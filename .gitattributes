@@ -1,0 +1,5 @@
+# Store and restore every file byte-for-byte.
+# build.bat is CRLF on disk on purpose: cmd.exe can lose a `goto` label in an LF-only batch
+# file. Git for Windows on this box has core.autocrlf=true system-wide; this line switches the
+# conversion off for this repo so what is on disk is exactly what is committed.
+* -text

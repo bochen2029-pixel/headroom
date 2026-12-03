@@ -1,0 +1,22 @@
+# build outputs
+/build/
+*.obj
+*.res
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# runtime state: never commit a live journal, log, history or local config
+*.log
+*.etl
+/journal/
+/state/
+/headroom.toml
+/headroom.ini
+/headroom.json
+
+# harness-local
+/.claude/worktrees/
+/.claude/settings.local.json
