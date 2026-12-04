@@ -7,8 +7,10 @@
 //
 //   eat --mb N --cap-mb C --rate MBPS --seconds S [--dry-run]
 //
-//   Commits N MB in 16 MB chunks at MBPS MB/s, writing every page so it is really resident, holds
-//   it until S seconds after the start, then frees it. Refuses N above C, and C above half of the
+//   Commits N MB in 16 MB chunks at MBPS MB/s, paced against an absolute schedule (a chunk is due at
+//   start + i x 16 MB / MBPS, with no sleep while behind), writing every page so it is really
+//   resident, holds it until S seconds after the start, then frees it. Its report gives the rate it
+//   reached (rate_reached_mb_s) and how far it fell behind the schedule at worst. Refuses N above C, and C above half of the
 //   physical memory. Whatever it was told, it stops allocating as soon as system commit passes 85%
 //   of the commit limit. Ctrl+C frees everything and exits. --dry-run validates the arguments,
 //   prints the plan as JSON and exits without allocating.
@@ -94,26 +96,68 @@ int wmain(int argc, wchar_t** argv) {
     GetSystemInfo(&si);
     std::vector<void*> chunks;
     const ULONGLONG t0 = GetTickCount64();
-    const DWORD pause_ms = static_cast<DWORD>(16000 / rate);  // one 16 MB chunk per pause
+    // Paced against an absolute schedule: chunk i is due at t0 + i x (16 MB / rate). Behind schedule
+    // it does not sleep at all. (It used to sleep 16000 / rate ms AFTER each chunk: Sleep(15) at
+    // 1024 MB/s lasts until the next timer tick, 15.6 ms or more, and the touching of the chunk's
+    // pages came on top, so it ate about half the rate it was asked for: F42.)
+    LARGE_INTEGER freq{}, start{}, now{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    const auto elapsed_ms = [&] {
+        QueryPerformanceCounter(&now);
+        return static_cast<double>(now.QuadPart - start.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+    };
+    const double per_chunk_ms = 16.0 * 1000.0 / static_cast<double>(rate);
     bool stopped_by_ceiling = false;
-    uint64_t held = 0;
+    uint64_t held = 0, done = 0;
+    double filled_ms = 0, worst_behind_ms = 0, base_ms = 0, stalled_ms = 0, last_start_ms = 0;
     while (!g_stop.load() && held + kChunk <= static_cast<uint64_t>(mb) << 20 &&
            GetTickCount64() - t0 < static_cast<ULONGLONG>(seconds) * 1000) {
-        if (commit_fraction() > kCommitCeiling) {
+        const double due = base_ms + static_cast<double>(done) * per_chunk_ms, at = elapsed_ms();
+        if (at < due) {
+            Sleep(static_cast<DWORD>(due - at));  // under a millisecond: Sleep(0), a yield
+            continue;
+        }
+        // One long gap between the starts of two chunks is a stall (suspended by a pause, say, while
+        // it waited or while it touched a chunk's pages, where it spends most of its time near
+        // capacity): booked as such, left out of the rate it reports, and the schedule starts again
+        // from now instead of eating the backlog unpaced (the review of D59, 6; the final review of the blow,
+        // D1). A lag that grows chunk by chunk is the eater being slower than asked: it stays in the
+        // rate and in worst_behind_ms (the review of the D59 fixes, C3).
+        const double gap = at - last_start_ms;
+        const bool stall = done != 0 && gap > per_chunk_ms + 1000;
+        // The commit ceiling every eight chunks (128 MB), not before every chunk.
+        if (done % 8 == 0 && commit_fraction() > kCommitCeiling) {
             stopped_by_ceiling = true;
             break;
         }
         auto* p = static_cast<volatile char*>(VirtualAlloc(nullptr, kChunk, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         if (p == nullptr) break;
+        // Booked only once the chunk is allocated: a loop that stops at the ceiling or on a failed
+        // allocation books no gap that runs past the last chunk filled (the review of the panel check, 5).
+        if (stall) {
+            stalled_ms += gap - per_chunk_ms;
+            base_ms += at - due;
+        } else if (at - due > worst_behind_ms) {
+            worst_behind_ms = at - due;
+        }
+        last_start_ms = at;
         for (uint64_t off = 0; off < kChunk; off += si.dwPageSize) p[off] = 1;
         chunks.push_back(const_cast<char*>(p));
         held += kChunk;
-        Sleep(pause_ms);
+        ++done;
+        filled_ms = elapsed_ms();
     }
+    // A stall still in force when the loop ended (the last chunk's pages touched while suspended, and
+    // no chunk after it to book the gap): booked the same way (the review of the final fixes, 3, D1).
+    if (done != 0 && filled_ms - last_start_ms > per_chunk_ms + 1000) stalled_ms += filled_ms - last_start_ms - per_chunk_ms;
+    const double eating_ms = filled_ms - stalled_ms;
+    const double rate_reached = eating_ms > 0 ? static_cast<double>(held >> 20) / (eating_ms / 1000.0) : 0.0;
     while (!g_stop.load() && GetTickCount64() - t0 < static_cast<ULONGLONG>(seconds) * 1000) Sleep(100);
     for (void* p : chunks) VirtualFree(p, 0, MEM_RELEASE);
-    std::printf("{\"tool\":\"eat\",\"mb\":%lld,\"held_mb\":%llu,\"stopped_by_commit_ceiling\":%s,\"elapsed_s\":%.2f}\n",
-                mb, static_cast<unsigned long long>(held >> 20), stopped_by_ceiling ? "true" : "false",
-                static_cast<double>(GetTickCount64() - t0) / 1000.0);
+    std::printf("{\"tool\":\"eat\",\"mb\":%lld,\"held_mb\":%llu,\"rate_asked_mb_s\":%lld,\"rate_reached_mb_s\":%.0f,"
+                "\"filled_s\":%.2f,\"stalled_s\":%.2f,\"worst_behind_ms\":%.0f,\"stopped_by_commit_ceiling\":%s,\"elapsed_s\":%.2f}\n",
+                mb, static_cast<unsigned long long>(held >> 20), rate, rate_reached, filled_ms / 1000.0, stalled_ms / 1000.0,
+                worst_behind_ms, stopped_by_ceiling ? "true" : "false", static_cast<double>(GetTickCount64() - t0) / 1000.0);
     return 0;
 }

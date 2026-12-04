@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="headroom" version="0.1.7.0"/>
+  <assemblyIdentity type="win32" name="headroom" version="0.1.11.0"/>
   <!-- asInvoker, always. The same exe is the unelevated wrapper and CLI and the elevated daemon.
        Elevation comes only from how the daemon is started (a scheduled task), never from this
        file: spec invariant 5, "never elevates anything". Do not raise this level. -->

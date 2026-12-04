@@ -108,6 +108,7 @@ once (F15).
 ### D21 · Tell the agent (P6)
 When a wrapped tree was paused or killed, the wrapper says so on stderr as the command returns,
 and bucket trees get a hint variable that names `headroom why` (F16).
+*As built (0.1.10): the notice on stderr is not built yet; `headroom log` and `headroom why` record pauses and kills.*
 
 ### D22 · Compare, then restore (P7)
 Headroom restores a setting only if its current value is still the one headroom set. Otherwise
@@ -321,7 +322,7 @@ format spec Appendix A sketches, parsed by a subset written here (`src/config.cp
 of tables, strings, numbers, booleans, arrays, inline tables; no dependency). Read at start and
 again when the file changes. A file that does not parse or holds a value out of range is refused
 as a whole, with the line number, and the settings in force stay; unknown keys are warnings.
-Any `[[rule]]` in the file replaces the built-in rules. headroom never writes this file: the
+Any `[[rule]]` in the file replaces the built-in rules. headroom never writes this file (as built, one exception: `headroom config --init`, and the tray's "Open the config" when there is no file yet, write the default file; nothing ever rewrites one): the
 knob's position and the on/off state persist in the journal (the config only gives their first
 values, and a later edit of `level` or `enabled` applies as a turn of the knob), and rules made
 with `headroom tag --remember` go to `remembered.toml` beside it, read after it. `headroom config`
@@ -360,7 +361,7 @@ are paused by stage 2's ladder, not by hand. `headroom daemon --stop` asks for a
 Spec §14, built as a thread of the daemon (`src/ui.cpp`). The choices in it:
 - **One owner.** A tray icon and system-wide hotkeys exist once per desktop, so the daemon on the
   default pipe has them and a daemon on any other pipe (every test) has none, unless `--ui`;
-  `--no-ui` turns them off. A hotkey that cannot be registered is logged and shown in `status`,
+  `--no-ui` turns them off. A hotkey that cannot be registered is logged and shown in `status --json` (as built, not in the text form of `status`),
   and the daemon runs on.
 - **A burst is one change.** Every knob detent still in the queue is taken with the first and the
   steps are applied in order, stopping at the ends as a knob does (`turned()`): twenty turns are
@@ -546,7 +547,7 @@ once, or turns it on under Settings, Personalisation, Taskbar, Other system tray
 does not promote itself: that is a registry write nobody documented.
 
 ### D57 · The name is Headroom; it is published like Tape; the first release is 0.2.0
-*The owner's decisions, 2026-12-02 23:50 and 2026-12-03 00:10*.
+*The owner's decisions, 2026-12-02, about 23:45 and at 23:52*.
 The tool is published as a public, MIT-licensed repository `headroom` under the owner's
 account, patterned on their repository `tape`, and gets an entry after Tape on their site with a
 page of its own that features, among the rest, the emergency blow with its screenshot. The
@@ -556,3 +557,141 @@ its own: this working repository's notebook (the lab notebook, the machine, the 
 reviews, the raw runs, the session rules) stays private, and the public tree is rebuilt from a
 commit by a written procedure, so that each release is cleansed the same way. The page and the
 README say what is built and what is not, with measured numbers and their conditions.
+
+### D58 · Stage 2 is merged with its limits written down
+Merged on 2026-12-03 as 0.1.8 after two independent reviews (the review of stage 2,
+the review of stage 2's fixes). The numbers the helper chose where the spec gives none (the exit factor
+of 1.10 held 5 s, the commit thresholds, one pause per 3 s and one resume per 10 s, the back-off,
+1 MiB/s as "writing") are in the stage 2 notes (kept private) and stand as provisional until the pressure tests
+have run. What is known and not fixed, each a choice to revisit:
+- **The daemon trims and suspends while it holds its lock** (the other half of finding 5), so the
+  pipe, the tray and the hotkeys stall for as long as that takes; unmeasured. A wrapper no longer
+  takes that silence for an open gate, but its first ping is a single 500 ms try: a command that
+  arrives in such a moment starts at once, demoted, in no job.
+- **A shortage of commit**: suspending frees no commit, so if the bucket holds it, pausing stops
+  the growth and nothing more; the ladder then only warns, with no time bound. Getting commit
+  back means ending something: the ladder never does (invariant 7); "end one tree" and the
+  emergency blow are the user's (stage 2b). How long a paused tree may wait is owner question 6.
+- **The back-off never decays**: after a burst of pauses each remaining tree can wait 320 s.
+- **A coding session's MCP servers** that talk over stdio hold no listening socket, so D41 does
+  not see them and the ladder may pause them (finding 11; owner question 16).
+- **A harness started through `headroom run`** is a launched tree and would be paused whole.
+- **Watched volumes** are the system volume and the daemon's TEMP unless `[disk] volumes` says
+  otherwise; a bucket tree's own working folder is not looked up.
+- **`PipeServer::unstick`** does not run once the main loop has ended: a client stalled at that
+  moment holds up the daemon's exit (everything has been restored by then).
+- **Quiet tests read the machine's real memory** (F41): to be given scripted readings.
+
+### D59 · The pause is too slow by the design's own numbers; cut the latency, keep the 5 s
+From F42. The acceptance item stays as written (an eater cannot hold available memory below half
+the margin for more than 5 s) and is not met: 8.0 s. It is not relaxed to fit the result, because
+the result shows what the number protects against: from the pause line an eater at 1 GiB/s has
+four seconds to zero, and the ladder took five to decide. What changes, in this order, each
+measured again with `tests/pressure.ps1` and with a faster eater:
+1. **Read memory at the daemon's tick, not with the process snapshot.** Two counters cost
+   nothing, and waiting up to a second to see a crossing and up to another to act on it is two of
+   the five seconds.
+2. **Pause on the rate, not only on the clock.** The 3 s hold is the guard against pausing on a
+   dip (invariant 9), and it is right for a value that sits below the line. A value that is below
+   the line and still falling fast enough to reach zero within the hold has nothing left to wait
+   for: the pause is due at once. The hold stays for everything else.
+3. If it is still short after both: the per-tree commit cap, which the falsifier names, from
+   opt-in to default for launched trees.
+Provisional, taken under the owner's delegation; the helper wrote the ladder and makes the
+change, and a reader who did not write it checks it, as before. 0.2.0 waits for this item.
+
+### D60 · The blow holds one handle per target, from first sight to the end
+From the helper session's second look at the engine (the review of the blow's engine), which found
+that a process the blow had suspended could become unreachable: it was suspended through one
+handle, ended through a second opened later by PID, and resumed through a third, and an open that
+failed for want of resources (the very state the blow is for) left it suspended with nothing that
+would try again. Now:
+- **Each target is opened once**, when it is first seen, with every right the blow needs, and its
+  creation time is checked on that handle. It is suspended (`Freezer::freeze_held`, new: the
+  ledger and the journal first, as ever, through the caller's handles), ended and, if it could not
+  be ended, resumed through that same handle, which is held until the blow is over. While it is
+  held the system cannot hand the PID to another process. The last loop, which resumes and closes,
+  neither allocates nor opens anything; the ledger's own thaw stays behind it as a second try, and
+  whatever still fails stays listed for off, exit and the guard.
+- **The limit counts every process named, over every pass**, not the first reading only: above it
+  at the first reading nothing is touched, and above it later the blow stops where it is.
+- **Orphans are kept apart from the scope's roots**: an orphan taken in by its dead parent no
+  longer becomes a root of its own, and `orphan_of` is strict at both ends of the parent's life. A
+  target found gone by itself has its exit noted too, so that what it started in its last moments
+  is still found.
+- **A parent must have been created strictly before its child** (`link` in `snapshot.cpp`): one
+  created at the same instant is no parent. It closes the one road by which the two scope checks,
+  which read the same links, could both be wrong together.
+- **The report says who still holds a survivor**: one that another pause of headroom's holds (the
+  memory ladder's, `headroom pause`) is said to be still paused, not to run on; and a late reason
+  to stop, found by the last reading, is no longer lost.
+Left as they are: the blow's ledger group still shows as a paused tree if anything is left in it
+(the review's 6); a process that exits by itself with the blow's exit code counts as ended by it
+(8); the scoped form is `taskkill /T` with refusals, open to any caller (9), and ROADMAP's
+"cannot be fired from the bucket" is about the whole-session blow.
+
+### D61 · The emergency blow is fired by hand, from the tray panel only
+Stage 2b's wiring (0.1.10). The engine is D54 and D60; this is who reaches it. Six reviews by
+readers who did not write it came first: the review of the blow's wiring, which stopped the first version;
+the review of the wiring's fixes; the final review of the blow; the review of the final fixes;
+the review of the panel check; and the review of the hold, of the design as merged.
+- **Only a press and hold fires a blow of the whole session.** The tray panel opens from a click
+  on the tray icon or from the tray's menu; its EMERGENCY BLOW button turns into BLOW NOW and
+  Cancel in place. BLOW NOW fires only when a pointing device's button is pressed on it, held for a
+  second, and released on it (with `[blow] confirm = false`, the same on EMERGENCY BLOW). The press
+  and the release must both come from the hardware (`GetCurrentInputMessageSource`); the press must
+  come a double-click's time (600 ms or more) after the button was drawn; the hold is measured by
+  the two messages' own times, so a late UI thread changes nothing. A click, a double-click,
+  clicks queued while the UI thread was busy, a posted or sent message, a synthesized keystroke, a
+  script: none of them fires it; posted and sent presses were tried and refused. Cancel closes the
+  panel. One documented exception stands: input injected by a UIAccess program counts as hardware,
+  and only a deliberate actor gets there.
+- **The hotkey and the command line only ask the question.** `[hotkeys] blow` (unbound until the
+  owner binds it; no auto-repeat) and `headroom blow --fire --yes` open the panel at its question,
+  and a human answers it. The question closes by itself after 15 s; asking again while it shows
+  changes nothing. The first design fired on the hotkey's second press. A review showed that a
+  script's injected keystrokes pass any check of the keys' state, and that on a machine slow
+  enough to need the blow a real quick tap can be read after the key is up and be dropped
+  (the review of the wiring's fixes, C). A mouse press's hardware origin and its time travel with its
+  message, however late it is read. The owner's view, 2026-12-03: a program that can post to the daemon's window
+  already runs as the user and could end the programs itself, so this is not about attackers; it
+  is about accidents, since agents script and test on this machine, and one of these very tests
+  posted exactly such a message.
+- **Why press and hold.** The reviews of the click logic kept finding new ways for clicks to slip
+  through: a quick double-click answering a question never drawn, a stray click or a slow stray
+  double-click on a panel that had opened uninvited (from an agent's `--fire --yes`, say), Cancel
+  leading back to an armed state (the final review of the blow, the review of the final fixes,
+  the review of the panel check). Two rounds of patches each opened new edge cases. A second's hold
+  on the red button is deliberate by any measure, whoever opened the panel, and closes the class.
+- **Refused:** a daemon that is not on the default pipe (a test's) never fires a whole session, at
+  the fire itself; `--fire --yes` from a caller under a coding-harness session, from another
+  session, or where there is no tray or no button; a press while the daemon is stopping; a second
+  blow within 10 s of the last. Each refusal is logged with its reason.
+- **What survives** besides the plan's own keep (the desktop, headroom, the exemption list): the
+  daemon's guard, and every process attached to the daemon's console.
+- **After a blow of the whole session**, on a thread of its own once the daemon's lock is let go:
+  WSL is asked to shut down (`[blow] wsl`) and the restart list is opened, both through Explorer
+  with the user's ordinary token (invariant 5); the daemon's exit waits up to 5 s for that thread
+  and logs what was cut. Alt+F4 on the panel only hides it.
+- **The scoped form through the daemon** (`headroom blow --fire --only-under PID --daemon`) ends
+  trees with the daemon's rights, so only for a caller in its session whose token is at least as
+  trusted as the daemon's; anyone else uses the in-process form.
+Not testable by a script, so not tested: a hardware press and hold (and with it the fire itself),
+a real blow of the whole session, the WSL step. The owner can try the panel by hand, safely, in
+`headroom ui --demo 60`, whose button ends nothing. Tested (`tests/blow.ps1`, `tests/ui.ps1`):
+the refusals, that posted and sent keys, clicks and presses held past the second fire nothing, and
+that a scoped blow through the daemon suspends first.
+
+### D62 · The hold shows its progress; firing does not change
+The owner's idea after their hand test of D61 (2026-12-03 21:58), as many sites do it: while BLOW
+NOW is held, a darker red sweeps across it from the left over the second, and when it is full the
+label reads LET GO TO BLOW. Off the button it shows no fill and reads BLOW NOW, since letting go
+there fires nothing; back on it, the fill shows the time since the press. Letting go, losing the
+capture, hiding the panel or Cancel empties it at once. The fill is a picture of the clock, not
+the clock: on a machine slow enough to need the blow it can freeze while the press's own time runs
+on, so the way to back out is to let go before a second or to slide off the button, never "before
+it fills" (the review of the fill). A press inside the guard, which does not
+count, shows no fill. Firing is exactly D61's: on the release, decided by `hold_fires`; the fill's
+timer only paints. Before it, nothing showed while the button was held, so a person could not tell
+when the second was up (the owner asked "is that one real second?"; the last review of D61 had
+noted the same gap). `headroom ui --preview` draws the question held at 60% and full.

@@ -22,6 +22,7 @@
 #include "classify.h"
 #include "config.h"
 #include "daemon.h"
+#include "diskwatch.h"
 #include "flatjson.h"
 #include "focus.h"
 #include "freeze.h"
@@ -30,6 +31,7 @@
 #include "nt.h"
 #include "observe.h"
 #include "pipe.h"
+#include "ram.h"
 #include "run.h"
 #include "snapshot.h"
 #include "state.h"
@@ -81,9 +83,10 @@ constexpr Verb kVerbs[] = {
     {"level", 0, "headroom level <0..4> | up | down", "how many physical cores are kept away from the bucket"},
     {"config", 0, "headroom config [--path | --defaults | --init | --check [FILE]]",
      "the settings in force; where the config file is; write the default one; validate one"},
-    {"blow", 0, "headroom blow --list [--all] [--json] | --fire --only-under PID[,PID...] [--max N]",
-     "what the emergency blow would end right now, and what would survive (ends nothing); or end the trees under the "
-     "processes given, and nothing else. Firing on the whole session comes after stage 2"},
+    {"blow", 0, "headroom blow --list [--all] [--json] | --fire --only-under PID[,PID...] [--max N] [--daemon] | --fire --yes",
+     "what the emergency blow would end right now, and what would survive (ends nothing); end the trees under the "
+     "processes given, and nothing else; or open the tray panel at the blow of the whole session, which fires only when "
+     "a person presses and holds BLOW NOW for a second"},
     {"autostart", 0, "headroom autostart on | off | status",
      "start the daemon at your logon (a scheduled task for headroomw.exe); only this command creates or removes it"},
     {"ui", 0, "headroom ui --check-hotkeys | --preview FILE.png | --demo SECONDS",
@@ -199,6 +202,39 @@ void selftest_core(Checks& c) {
     check(c, glob(L"vmmem*", L"vmmemWSL") && !glob(L"vmmem", L"vmmemWSL"), "core: glob: a trailing star, and an exact name");
     check(c, iequals(L"C:/A/b.EXE", L"c:\\a\\B.exe"), "core: paths compare without case, either slash");
     check(c, !exe_path_utf8().empty(), "core: own image path is readable");
+
+    // precise_now() is the clock creation times are stamped with (F27). First, that it is that
+    // clock at all: it moves between clock ticks, where the coarse one stands still.
+    uint64_t last = 0;
+    int moved = 0;
+    for (const double until = now_s() + 0.005; now_s() < until;) {
+        const uint64_t t = precise_now();
+        if (t != last) ++moved;
+        last = t;
+    }
+    check(c, moved >= 50, "core: precise_now() moves between clock ticks (fifty times or more in 5 ms)");
+    // Then what depends on it: a moment stamped as a process is created never reads earlier than
+    // that process's creation time. On the coarse clock it did, about every second time (F27), and
+    // a child born just before a squeeze was lifted then counted as born after it.
+    int made = 0, behind = 0;
+    for (int i = 0; i < 8; ++i) {
+        wchar_t line[] = L"cmd.exe /c exit 0";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, line, nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) continue;
+        const uint64_t stamp = precise_now();
+        FILETIME born{}, e{}, k{}, u{};
+        if (GetProcessTimes(pi.hProcess, &born, &e, &k, &u)) {
+            ++made;
+            if (ft64(born) > stamp) ++behind;
+        }
+        TerminateProcess(pi.hProcess, 0);  // it never ran an instruction
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    check(c, made == 8 && behind == 0,
+          "core: a moment stamped as a process is created never reads earlier than its creation time (eight processes; F27)");
 }
 
 int cmd_selftest() {
@@ -219,6 +255,8 @@ int cmd_selftest() {
     selftest_pipe(c);
     selftest_trees(c);
     selftest_freeze(c);
+    selftest_ram(c);
+    selftest_diskwatch(c);
     selftest_ui(c);
     selftest_autostart(c);
     selftest_blow(c);

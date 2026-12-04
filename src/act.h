@@ -65,6 +65,18 @@ public:
     // A new fence (the knob, away mode) for every demoted process whose affinity headroom manages.
     // One whose affinity someone else has changed is left to them. Returns how many moved.
     int set_fence(uint64_t fence);
+    // The memory squeeze (spec 9, level 2): while memory is short, every demoted process's memory
+    // priority is lowered once more, to `mem`. mark_squeezed changes the records only and returns
+    // how many it marked: the caller writes the journal, then calls apply_squeeze (journal first).
+    // lift_squeeze puts each process back to what headroom had set and clears the marks; the caller
+    // writes the journal after it. At every moment the record names both values headroom may have
+    // left, so a restore that compares first (D22) puts the original back from either (state.h).
+    // A marked process that does not hold what headroom set when the squeeze is applied (it lowered
+    // itself, or someone changed it) is left alone and loses its mark: `unmarked` counts those, and
+    // the caller writes the journal once more if there were any.
+    int mark_squeezed(ULONG mem);
+    int apply_squeeze(int* unmarked = nullptr);
+    int lift_squeeze();
     int restore_all(const char* why);  // clean exit; returns how many had something put back
     std::vector<ProcRecord> records() const;
     size_t size() const { return demoted_.size(); }
@@ -76,9 +88,23 @@ private:
         if (log_) log_(event, std::move(l));
     }
     std::unordered_map<Key, ProcRecord, KeyHash> demoted_;
+    std::vector<Key> to_squeeze_;  // marked by mark_squeezed, not yet lowered by apply_squeeze
+    // The squeeze in force, or the last one lifted: its value and its span (FILETIME). A child born
+    // within that span under a demoted parent inherited the value; plan() needs this to tell.
+    bool squeeze_open_ = false;
+    ULONG squeeze_value_ = 0, lifted_mem_ = 0;
+    uint64_t squeeze_began_ = 0, squeeze_lifted_ = 0;
     std::vector<Key> scope_;
     std::function<void(const char*, Line)> log_;
 };
+
+// Who is suspended with a heavy tree that has no job (spec 9, level 3): its recorded members, and
+// the processes started since the classifier last looked (`seen`) whose nearest judged ancestor is
+// a member. A process the classifier saw and left alone is out, and so is everything it has started
+// since; the same for one that `shielded` names (headroom's own, a never-touch image). One flag
+// per process of the table.
+std::vector<char> pause_set(const Table& t, const std::vector<Key>& members, const std::unordered_set<Key, KeyHash>& seen,
+                            const std::function<bool(const Proc&)>& shielded);
 
 void selftest_act(Checks& c);
 

@@ -1,0 +1,47 @@
+% cover.tex: the title page of the Headroom guide, included before the body (pandoc -B), then roman
+% page numbers until the front matter switches to arabic. pandoc substitutes nothing here: the
+% version and the date are \hrversion and \hrdate, set once in header.tex.
+\begin{titlepage}
+\thispagestyle{empty}
+\sffamily
+\vspace*{0.2in}
+\begin{tikzpicture}
+  % The tray icon as headroom draws it (D47, D56): a disc in the state's color, a shade lighter at
+  % the top, with a darker rim and the knob's level on it; beside it, the flyout's four boxes, one
+  % per level, filled up to where the knob stands.
+  \shade[top color=hrgreen!80!white, bottom color=hrgreen!88!black] (0,0) circle (0.56in);
+  \draw[line width=1.5pt, hrgreen!72!black] (0,0) circle (0.56in);
+  \node[text=white, font=\sffamily\bfseries\fontsize{56}{56}\selectfont] at (0,-0.015in) {2};
+  \fill[hrgreen, rounded corners=2.5pt] (0.92in,-0.14in) rectangle ++(0.28in,0.28in);
+  \fill[hrgreen, rounded corners=2.5pt] (1.28in,-0.14in) rectangle ++(0.28in,0.28in);
+  \fill[black!18, rounded corners=2.5pt] (1.64in,-0.14in) rectangle ++(0.28in,0.28in);
+  \fill[black!18, rounded corners=2.5pt] (2.00in,-0.14in) rectangle ++(0.28in,0.28in);
+\end{tikzpicture}
+\par\vspace{0.6in}
+{\fontsize{48}{52}\selectfont\bfseries\color{hrink}Headroom\par}
+\vspace{0.18in}
+{\fontsize{17}{22}\selectfont\color{hrgray}A foreground-first resource governor for Windows 11\par}
+\vspace{0.42in}
+{\color{hraccent}\rule{\textwidth}{1.4pt}\par}
+\vspace{0.32in}
+{\fontsize{23}{28}\selectfont\bfseries\color{hrink}User, Administrator and Developer Guide\par}
+\vspace{0.16in}
+{\fontsize{14}{18}\selectfont\bfseries\color{hraccent}Guide for version \hrversion\par}
+\vfill
+{\normalsize\color{hrink}\hrdate\par}
+\vspace{5pt}
+{\normalsize\color{hrink}Copyright (c) 2026 Bo Chen\enspace\textbar\enspace MIT License\par}
+\vspace{5pt}
+{\normalsize\href{https://github.com/bochen2029-pixel/headroom}{\color{hrgray}github.com/bochen2029-pixel/headroom}\par}
+\vspace{0.24in}
+{\color{hrrule}\rule{\textwidth}{0.5pt}\par}
+\vspace{7pt}
+\begin{minipage}{\textwidth}\small\rmfamily\color{hrgray}\setstretch{1.1}
+\textbf{\sffamily\color{hrink}Before you start.} Version \hrversion\ is built from source; packaged releases begin
+with 0.2.0. What is built, what is measured and what is not yet met is summed up under
+\emph{Status} on the first page after the contents. Every measurement in this guide was made on one
+8-core, 16-thread Windows 11 desktop, and Appendix~D gives each one with its conditions.
+\end{minipage}
+\end{titlepage}
+\setcounter{page}{1}
+\pagenumbering{roman}

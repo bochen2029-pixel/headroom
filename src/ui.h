@@ -41,6 +41,9 @@ struct UiState {
     struct Blow {
         bool button = false;
         int would_end = 0;
+        bool counted = true;  // false while the panel is shown and what a blow would end is still being counted
+        bool fires_here = false;  // [blow] confirm = false: EMERGENCY BLOW itself fires, held a second (D61)
+        double hold = 0;          // the hold's progress on the button that fires, 0 to 1: a darker fill; 1 says LET GO TO BLOW
         uint64_t bytes = 0;
     } blow;
     struct Item {
@@ -58,9 +61,9 @@ struct UiHooks {
     std::function<void()> toggle;
     std::function<void(DWORD pid, bool heavy, bool remember)> tag;
     std::function<void()> quit;
-    // The emergency blow (D53). `blow` is called once the user has gone through the button and its
-    // one confirmation, or pressed the hotkey twice; `blow_look` says what a blow would end at
-    // this moment, for the panel's caption.
+    // The emergency blow (D53, D61). `blow` is called only once the user has pressed and held the
+    // panel's BLOW NOW for a second (with confirm = false, EMERGENCY BLOW); the hotkey only opens
+    // the question. `blow_look` says what a blow would end at this moment, for the panel's caption.
     std::function<void(const char* how)> blow;
     std::function<UiState::Blow()> blow_look;
     std::function<std::wstring()> config_file;  // its path; written with the defaults first if missing
@@ -71,10 +74,13 @@ struct UiConfig {
     bool tray = true, flyout = true;
     int flyout_ms = 1500;
     std::string up, down, toggle;  // hotkeys as the config writes them
-    std::string blow = "none";     // the blow's hotkey: a second press within two seconds fires
+    std::string blow = "none";     // the blow's hotkey: it opens the panel at its question; it never fires
     bool blow_button = true;       // the panel and the menu show EMERGENCY BLOW
     bool blow_confirm = true;      // one confirmation before it fires
-    bool quiet_panel = false;      // tests: the panel is shown without taking the focus
+    // Tests only, set by `headroom ui --demo --quiet` and never by the daemon: the panel is shown
+    // without taking the focus, and posted clicks and blow hotkeys count, since the demo's hooks only
+    // print. Everywhere else the blow takes the user's own hand only (the review of the blow's wiring, 1).
+    bool quiet_panel = false;
     std::wstring log_path;
 };
 
@@ -94,6 +100,9 @@ public:
     bool start(const UiConfig& c, UiHooks hooks);  // false when the window could not be made
     void configure(const UiConfig& c);             // a reloaded config: hotkeys registered again
     void update(const UiState& s, bool announce);  // from any thread; announce shows the flyout
+    // From any thread: shows the panel at its question (BLOW NOW and Cancel), for `headroom blow
+    // --fire --yes`, which never fires by itself: a human presses and holds (D61).
+    void show_blow_panel();
     void stop();                                   // never call it holding a lock a hook takes
     std::string hotkeys() const;                   // "up Ctrl+Alt+VolumeUp: ok; ..." for status and the log
     bool tray_shown() const;                       // the taskbar took the icon
@@ -102,6 +111,11 @@ private:
     struct Impl;
     std::unique_ptr<Impl> p_;
 };
+
+// Opens a program as the user, through the desktop shell (Explorer starts it, with the user's
+// ordinary token), never with the daemon's own (invariant 5). `hidden`: no window. Any thread;
+// it takes care of COM itself. False when the shell could not be reached or refused.
+bool shell_open(const std::wstring& program, const std::wstring& args, bool hidden);
 
 // headroom ui --check-hotkeys | --preview FILE.png | --demo SECONDS [--quiet] [--no-confirm]
 int cmd_ui(int argc, char** argv);

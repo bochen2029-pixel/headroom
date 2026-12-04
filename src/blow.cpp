@@ -10,6 +10,10 @@
 
 #include "config.h"
 #include "log.h"
+#include "nt.h"
+#include "pipe.h"
+#include "flatjson.h"
+#include "state.h"
 #include "sense.h"
 
 namespace headroom {
@@ -210,15 +214,19 @@ uint64_t created_of(HANDLE h) {
     return GetProcessTimes(h, &c, &e, &k, &u) ? ft64(c) : 0;
 }
 
-const Key kBlowGroup{0xFFFFFFF0u, 0xB10};  // the ledger's group for what a blow suspends
+// Every right the blow needs on a process it means to end, asked for once.
+constexpr DWORD kBlowAccess = PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
 
-// Is `i` a scope root, or does a chain of validated parents lead up from it to one? A second road
-// to what blow_plan works out downwards from the roots: the two must agree before anything is touched.
-bool descends(const std::vector<View>& P, size_t i, const std::vector<Key>& scope) {
+// Is `i` a scope root or an orphan taken in, or does a chain of validated parents lead up from it
+// to one? The plan works the same links downwards from the roots: the two must agree before
+// anything is touched. (A guard against a mistake in the plan. Against a wrong link there is the
+// table's own test: a parent must have been created strictly before its child.)
+bool descends(const std::vector<View>& P, size_t i, const std::vector<Key>& scope, const std::vector<Key>& adopted) {
     int at = static_cast<int>(i);
     for (int hops = 0; at >= 0 && hops < 512; ++hops) {
         const View& p = P[static_cast<size_t>(at)];
         if (std::find(scope.begin(), scope.end(), p.key) != scope.end()) return true;
+        if (std::find(adopted.begin(), adopted.end(), p.key) != adopted.end()) return true;
         at = p.parent;
     }
     return false;
@@ -226,19 +234,33 @@ bool descends(const std::vector<View>& P, size_t i, const std::vector<Key>& scop
 
 struct Target {
     std::wstring image;
-    uint64_t bytes = 0;
-    bool critical = false;  // Windows marks it critical: never ended
-    bool gone = false;      // seen to be gone
-    bool by_us = false;     // it went with the blow's exit code
-    bool stuck = false;     // there, and could not be opened or ended
     std::wstring started_by;  // its parent's image when it was first seen, for the report
+    uint64_t bytes = 0;
+    HANDLE h = nullptr;       // opened once, at first sight, with kBlowAccess; closed when the blow is over
+    bool critical = false;    // Windows marks it critical: never ended
+    bool suspended = false;   // by this blow, through h: resumed through h if it is still there at the end
+    bool asked = false;       // its turn to be ended has come
+    bool terminated = false;  // TerminateProcess took it
+    bool gone = false;        // seen to be gone
+    bool by_us = false;       // it went by the blow's hand
+    bool stuck = false;       // there, and could not be opened with the rights to end it
+    bool orphan = false;      // taken in by its dead parent
 };
 
-// A process with no living parent, whose parent was one this blow ended: it is that target's
-// child if it was started while the target lived. (A PID the system has handed on since can only
-// have children started after the target was gone.)
+// One process the plan would end, as a reading of the machine saw it.
+struct Seen {
+    Key key;
+    std::wstring image, started_by;
+    uint64_t bytes = 0;
+    bool orphan = false;
+};
+
+// A process with no living parent, whose parent's PID was a target's: it is that target's child if
+// it was started while the target lived, strictly inside its life. A process cannot start another
+// in the instant it is created, nor in the instant it exits. And while the blow holds its handle
+// to the target, the system does not hand the target's PID to anyone else.
 bool orphan_of(uint64_t child_created, uint64_t parent_created, uint64_t parent_exited) {
-    return parent_exited != 0 && child_created >= parent_created && child_created <= parent_exited;
+    return parent_exited != 0 && child_created > parent_created && child_created < parent_exited;
 }
 
 // True when the process may not be ended because ending it would stop Windows, or when that
@@ -280,14 +302,14 @@ BlowReport blow_fire(const BlowRules& given, const BlowOptions& o, Freezer& free
 
     Sensing sense(3.0, 1.0);
     std::unordered_map<Key, Target, KeyHash> all;  // everything it set out to end, over all passes
-    std::unordered_map<DWORD, std::pair<uint64_t, uint64_t>> ended;  // by PID: when a target it ended was created, and when it exited
-    std::string stop;                              // set when a reading cannot be trusted: nothing more is touched
-    bool first_reading = true;
+    // By PID: when a target that has gone was created, and when it exited. For the orphan rule.
+    std::unordered_map<DWORD, std::pair<uint64_t, uint64_t>> ended;
+    std::vector<Key> adopted;  // orphans taken in: in scope by their dead parent, kept apart from the roots given
+    std::string stop;          // set when a reading cannot be trusted, or the limit is passed: nothing more is touched
 
-    // One reading of the machine: the processes to end that are there now. New ones are noted in `all`.
-    const auto reading = [&]() -> std::vector<Key> {
-        std::vector<Key> out;
-        if (!stop.empty()) return out;
+    // One reading of the machine: what the plan would end now. It touches nothing.
+    const auto look = [&]() -> std::vector<Seen> {
+        std::vector<Seen> out;
         Table table;
         Inputs in;
         if (!sense.tick(now_s(), table, in)) {
@@ -295,130 +317,190 @@ BlowReport blow_fire(const BlowRules& given, const BlowOptions& o, Freezer& free
             return out;
         }
         // A child that a target started in its last moments has no living parent to be found
-        // under. It joins the scope by its dead parent, if it was started while that one lived.
+        // under. It joins the scope by its dead parent, if it was started inside that one's life.
         if (scoped)
             for (size_t i = 0; i < in.procs.size(); ++i) {
                 if (in.procs[i].parent >= 0) continue;
                 const auto was = ended.find(table.procs[i].ppid);
                 if (was == ended.end() || !orphan_of(in.procs[i].key.created, was->second.first, was->second.second)) continue;
-                if (std::find(rules.scope.begin(), rules.scope.end(), in.procs[i].key) == rules.scope.end())
-                    rules.scope.push_back(in.procs[i].key);
+                if (std::find(adopted.begin(), adopted.end(), in.procs[i].key) == adopted.end()) adopted.push_back(in.procs[i].key);
             }
-        const std::vector<Fate> plan = blow_plan(in.procs, rules);
-        std::vector<Key> fresh;
+        BlowRules planning = rules;
+        planning.scope.insert(planning.scope.end(), adopted.begin(), adopted.end());
+        const std::vector<Fate> plan = blow_plan(in.procs, planning);
         for (size_t i = 0; i < plan.size(); ++i) {
             if (plan[i] != Fate::End) continue;
             const View& p = in.procs[i];
-            if (scoped && !descends(in.procs, i, rules.scope)) {
+            if (scoped && !descends(in.procs, i, rules.scope, adopted)) {
                 stop = "the plan named process " + std::to_string(p.key.pid) + " (" + utf8(p.image) +
                        "), which does not descend from the scope";
-                for (const Key& k : fresh) all.erase(k);
                 return {};
             }
-            auto it = all.find(p.key);
-            if (it == all.end()) {
-                Target t;
-                t.image = p.image;
-                t.bytes = table.procs[i].commit;
-                if (p.parent >= 0) t.started_by = in.procs[static_cast<size_t>(p.parent)].image;
-                if (const HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.key.pid)) {
-                    t.critical = created_of(h) == p.key.created && is_critical(h);
-                    CloseHandle(h);
-                }
-                it = all.emplace(p.key, std::move(t)).first;
-                fresh.push_back(p.key);
-            }
-            if (!it->second.critical) out.push_back(p.key);
-        }
-        if (first_reading) {
-            first_reading = false;
-            if (o.max_targets > 0 && static_cast<int>(out.size()) > o.max_targets) {
-                stop = "the first reading named " + std::to_string(out.size()) + " processes, above the limit of " +
-                       std::to_string(o.max_targets) + " this blow was given";
-                all.clear();
-                return {};
-            }
+            Seen s;
+            s.key = p.key;
+            s.image = p.image;
+            s.bytes = table.procs[i].commit;
+            if (p.parent >= 0) s.started_by = in.procs[static_cast<size_t>(p.parent)].image;
+            s.orphan = std::find(adopted.begin(), adopted.end(), p.key) != adopted.end();
+            out.push_back(std::move(s));
         }
         return out;
     };
+    // A target has gone: when it was created and when it exited, for the orphan rule.
+    const auto note_exit = [&](const Key& k, HANDLE h) {
+        FILETIME made{}, left_at{}, kernel{}, user{};
+        if (GetProcessTimes(h, &made, &left_at, &kernel, &user) && ft64(left_at) != 0) ended[k.pid] = {k.created, ft64(left_at)};
+    };
 
     bool journal_ok = static_cast<bool>(o.persist) && !rep.low_commit;
+    int suspended_first = 0;
+    std::vector<std::pair<Key, HANDLE>> held;
+    std::vector<Key> todo;
     try {  // (the passes below are not indented under it: a blow that runs out of memory stops, and resumes what it suspended)
     for (int pass = 0; pass < 4 && stop.empty(); ++pass) {
-        std::vector<Key> todo;
-        if (journal_ok) {
-            // Suspended first: the load stops at once, and nothing in reach can start a replacement.
-            // The ledger and the journal name each one before it is suspended (D20).
-            std::string unwritten;
-            freezer.freeze_exact(kBlowGroup, reading, o.persist, &unwritten, PROCESS_TERMINATE);  // never suspend what it could not then end
-            if (!unwritten.empty()) journal_ok = false;  // from here on they are ended without being suspended (D50)
-            if (!stop.empty()) break;
-            for (const auto& [k, t] : all)
-                if (!t.gone && !t.critical && !t.stuck) todo.push_back(k);
-        } else {
-            todo = reading();
-            if (!stop.empty()) break;
+        const std::vector<Seen> seen = look();
+        if (!stop.empty()) break;
+        // The limit is on every process named in all, over every pass. Above it at the first
+        // reading, nothing has been touched; above it later, it stops where it is.
+        size_t fresh = 0;
+        for (const Seen& s : seen)
+            if (all.find(s.key) == all.end()) ++fresh;
+        if (o.max_targets > 0 && all.size() + fresh > static_cast<size_t>(o.max_targets)) {
+            stop = pass == 0 ? "the first reading named " + std::to_string(fresh) + " processes, above the limit of " +
+                                   std::to_string(o.max_targets) + " this blow was given"
+                             : std::to_string(all.size() + fresh) + " processes named in all, above the limit of " +
+                                   std::to_string(o.max_targets) + " this blow was given: it stopped there";
+            break;
         }
+        // First sight: one handle each, with every right the blow will need, and the creation time
+        // checked on it. From here on this process is reached through that handle only.
+        for (const Seen& s : seen) {
+            if (all.find(s.key) != all.end()) continue;
+            Target t;
+            t.image = s.image;
+            t.started_by = s.started_by;
+            t.bytes = s.bytes;
+            t.orphan = s.orphan;
+            t.h = OpenProcess(kBlowAccess, FALSE, s.key.pid);
+            if (t.h == nullptr) {
+                if (GetLastError() == ERROR_INVALID_PARAMETER) {
+                    // It went by itself between the reading and now. What it started before that
+                    // is still its own: its exit is put at this moment, which is at most a few
+                    // milliseconds late.
+                    t.gone = true;
+                    ended[s.key.pid] = {s.key.created, precise_now()};
+                } else {
+                    t.stuck = true;  // there, and not to be opened with the right to end it: it is not suspended either
+                }
+            } else if (created_of(t.h) != s.key.created) {
+                CloseHandle(t.h);  // the PID has passed to another process, which is not touched
+                t.h = nullptr;
+                t.gone = true;
+                ended[s.key.pid] = {s.key.created, precise_now()};
+            } else {
+                t.critical = is_critical(t.h);
+            }
+            all.emplace(s.key, std::move(t));
+        }
+        todo.clear();
+        for (const auto& [k, t] : all)
+            if (t.h != nullptr && !t.gone && !t.critical && !t.asked) todo.push_back(k);
         if (todo.empty()) break;
         rep.fired = true;
         ++rep.passes;
 
-        struct Dying {
-            HANDLE h;
-            Key k;
-        };
-        std::vector<Dying> dying;
-        for (const Key& k : todo) {
-            Target& t = all[k];
-            const HANDLE h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, k.pid);
-            if (h == nullptr) {
-                if (GetLastError() == ERROR_INVALID_PARAMETER)
-                    t.gone = true;  // no such PID any more
-                else
-                    t.stuck = true;
-                continue;
+        if (journal_ok) {
+            // Suspended first: the load stops at once, and nothing in reach can start a replacement.
+            // The ledger and the journal name each one before it is suspended (D20), and it is
+            // suspended through the handle that will end it.
+            held.clear();
+            for (const Key& k : todo) held.emplace_back(k, all.find(k)->second.h);
+            std::string unwritten;
+            for (const Key& k : freezer.freeze_held(kBlowGroup, held, o.persist, &unwritten)) {
+                all.find(k)->second.suspended = true;
+                ++suspended_first;
             }
-            if (created_of(h) != k.created || WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
-                t.gone = true;  // it went by itself; the PID may be another's by now, and that one is not touched
-                CloseHandle(h);
-                continue;
-            }
-            if (is_critical(h)) {
-                t.critical = true;
-                CloseHandle(h);
-                continue;
-            }
-            TerminateProcess(h, kBlowExitCode);  // refused for one already on its way out: the wait below tells
-            dying.push_back(Dying{h, k});
+            if (!unwritten.empty()) journal_ok = false;  // from here on they are ended without being suspended (D50)
         }
-        const double until = now_s() + 2.0;
-        for (const Dying& d : dying) {
-            const double left = until - now_s();
-            Target& t = all[d.k];
-            if (WaitForSingleObject(d.h, left > 0 ? static_cast<DWORD>(left * 1000.0) : 0) == WAIT_OBJECT_0) {
-                DWORD code = 0;
+        for (const Key& k : todo) {
+            Target& t = all.find(k)->second;
+            t.asked = true;
+            if (WaitForSingleObject(t.h, 0) == WAIT_OBJECT_0) {  // it went by itself, or by someone else's hand
                 t.gone = true;
-                t.by_us = GetExitCodeProcess(d.h, &code) && code == kBlowExitCode;
-                FILETIME made{}, left_at{}, kernel{}, user{};
-                if (GetProcessTimes(d.h, &made, &left_at, &kernel, &user)) ended[d.k.pid] = {d.k.created, ft64(left_at)};
-            } else {
-                t.stuck = true;
+                note_exit(k, t.h);
+                continue;
             }
-            CloseHandle(d.h);
+            if (is_critical(t.h)) {  // it has become critical since it was first seen
+                t.critical = true;
+                continue;
+            }
+            if (!o.no_end) t.terminated = TerminateProcess(t.h, kBlowExitCode) != FALSE;
+        }
+        // Ending is asked for, not instant: two seconds in all for them to go.
+        const double until = now_s() + (o.no_end ? 0.0 : 2.0);
+        for (auto& [k, t] : all) {
+            if (!t.asked || t.gone || t.critical || t.h == nullptr) continue;
+            const double left = until - now_s();
+            if (WaitForSingleObject(t.h, left > 0 ? static_cast<DWORD>(left * 1000.0) : 0) != WAIT_OBJECT_0) continue;
+            DWORD code = 0;
+            t.gone = true;
+            t.by_us = t.terminated && GetExitCodeProcess(t.h, &code) && code == kBlowExitCode;
+            note_exit(k, t.h);
         }
     }
     } catch (const std::bad_alloc&) {
         stop = "memory ran out part-way: it stopped, and what it had suspended runs on";
     }
 
-    // Whatever it suspended and could not end runs on; the dead leave the ledger; the journal follows.
-    rep.suspended_first = freezer.count(kBlowGroup);
-    if (rep.suspended_first != 0) freezer.thaw(kBlowGroup, "the blow is over: what it could not end runs on");
-    freezer.prune();
-    if (o.persist) o.persist();
+    // The blow is over. Whatever it suspended and did not end is resumed through the handle it was
+    // suspended through, once, and its record leaves the ledger; then the handles go. Nothing in
+    // this loop allocates or opens anything, so it cannot fail for want of memory.
+    for (auto& [k, t] : all) {
+        if (t.h == nullptr) continue;
+        if (!t.gone && WaitForSingleObject(t.h, 0) == WAIT_OBJECT_0) {  // it went after the wait was over
+            DWORD code = 0;
+            t.gone = true;
+            t.by_us = t.terminated && GetExitCodeProcess(t.h, &code) && code == kBlowExitCode;
+        }
+        if (t.suspended && (t.gone || nt::resume_process(t.h) == 0)) {
+            freezer.forget(k);
+            t.suspended = false;
+        }
+        CloseHandle(t.h);
+        t.h = nullptr;
+    }
+    rep.suspended_first = suspended_first;
+    try {
+        // One it could not resume through its handle is tried once more the ledger's way, and stays
+        // listed if that fails too; records of processes it ended while another pause held them
+        // leave the ledger; the journal follows.
+        if (freezer.count(kBlowGroup) != 0) freezer.thaw(kBlowGroup, "the blow is over: what it could not end runs on");
+        freezer.prune();
+        if (o.persist) o.persist();
+    } catch (const std::bad_alloc&) {
+        // The ledger and the journal still name them: off, a clean exit or the guard resumes them.
+    }
+    // What is still there and still meant to go: it could not be ended, or something that stays
+    // has started it since.
+    try {
+        if (stop.empty() && rep.fired)
+            for (const Seen& s : look()) {
+                std::wstring said = s.image;
+                if (all.find(s.key) == all.end())
+                    said += s.started_by.empty() ? std::wstring(L" (started since)") : L" (started since, by " + s.started_by + L")";
+                else if (freezer.listed(s.key))
+                    said += L" (still paused: another pause of headroom's holds it)";
+                else
+                    said += L" (could not be ended)";
+                rep.survivors.push_back(std::move(said));
+            }
+    } catch (const std::bad_alloc&) {
+        if (stop.empty()) stop = "memory ran out while it looked at what was left";
+    }
 
     for (const auto& [k, t] : all) {
         ++rep.targets;
+        if (t.orphan) ++rep.orphans;
         if (t.critical) {
             ++rep.critical;
         } else if (t.gone) {
@@ -428,27 +510,22 @@ BlowReport blow_fire(const BlowRules& given, const BlowOptions& o, Freezer& free
             ++rep.could_not;
         }
     }
-    rep.refused = stop;
-    // What is still there and still meant to go: it could not be ended, or something that stays
-    // has started it since.
-    if (stop.empty() && rep.fired)
-        for (const Key& k : reading()) {
-            const Target& t = all[k];
-            rep.survivors.push_back(t.started_by.empty() ? t.image : t.image + L" (started by " + t.started_by + L")");
-        }
+    rep.refused = stop;  // after the last reading, which can itself find a reason
     GlobalMemoryStatusEx(&mem);
     rep.available_after = mem.ullAvailPhys;
     rep.seconds = now_s() - t0;
 
     if (o.log) {
         for (const auto& [k, t] : all) {
-            if (t.gone)
+            if (t.gone) {
                 o.log("blow_end", Line().u("pid", k.pid).s("image", utf8(t.image)).u("bytes", t.bytes).b("by_headroom", t.by_us).s("why",
                       "the emergency blow"));
-            else
-                o.log(t.critical ? "blow_spared" : "blow_survivor",
-                      Line().u("pid", k.pid).s("image", utf8(t.image)).s("why",
-                           t.critical ? "Windows marks it critical: ending it would stop the machine" : "it could not be ended, and runs on"));
+            } else {
+                const char* why = t.critical          ? "Windows marks it critical: ending it would stop the machine"
+                                  : freezer.listed(k) ? "it could not be ended, and another pause of headroom's still holds it"
+                                                      : "it could not be ended, and runs on";
+                o.log(t.critical ? "blow_spared" : "blow_survivor", Line().u("pid", k.pid).s("image", utf8(t.image)).s("why", why));
+            }
         }
         o.log("blow", Line()
                           .s("extent", scoped ? "scoped" : "session")
@@ -458,6 +535,7 @@ BlowReport blow_fire(const BlowRules& given, const BlowOptions& o, Freezer& free
                           .i("suspended_first", rep.suspended_first)
                           .i("critical", rep.critical)
                           .i("could_not", rep.could_not)
+                          .i("orphans", rep.orphans)
                           .i("passes", rep.passes)
                           .u("bytes", rep.bytes)
                           .i("ms", static_cast<long long>(rep.seconds * 1000.0))
@@ -471,6 +549,56 @@ BlowReport blow_fire(const BlowRules& given, const BlowOptions& o, Freezer& free
     return rep;
 }
 
+std::string blow_roots_refused(const std::vector<Key>& scope, const std::vector<DWORD>& callers) {
+    std::vector<uint8_t> scratch;
+    Table table;
+    if (!take(table, scratch)) return "the process table could not be read";
+    std::vector<Key> above;  // each caller and everything above it
+    for (const DWORD caller : callers)
+        for (int at = table.find(caller), hops = 0; at >= 0 && hops < 512; at = table.procs[static_cast<size_t>(at)].parent, ++hops)
+            above.push_back(table.procs[static_cast<size_t>(at)].key);
+    for (const Key& root : scope) {
+        const int i = table.find(root);
+        const std::wstring image = i >= 0 ? table.procs[static_cast<size_t>(i)].image : std::wstring();
+        const char* why = i < 0                                                        ? "is not running"
+                          : is_headroom(image) || is_desktop_image(image)              ? "is the desktop itself or headroom: not a tree to end"
+                          : std::find(above.begin(), above.end(), root) != above.end() ? "is the one that asks, or something it runs under"
+                                                                                        : nullptr;
+        if (why != nullptr) return "process " + std::to_string(root.pid) + " (" + utf8(image) + ") " + why;
+    }
+    return std::string();
+}
+
+bool under_harness(DWORD pid, const std::vector<Rule>& rules) {
+    std::vector<uint8_t> scratch;
+    Table table;
+    if (!take(table, scratch)) return true;  // cannot be shown not to be: refused
+    Identities ids;
+    for (int at = table.find(pid), hops = 0; at >= 0 && hops < 512; at = table.procs[static_cast<size_t>(at)].parent, ++hops) {
+        const Identity& id = ids.get(table.procs[static_cast<size_t>(at)]);
+        for (const Rule& r : rules)
+            if (r.kind == Rule::Kind::AncestorPath && !id.path.empty() && glob(r.pattern, id.path)) return true;
+    }
+    return false;
+}
+
+bool process_integrity(HANDLE process, DWORD& rid) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return false;
+    DWORD need = 0;
+    GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &need);
+    std::vector<uint8_t> buf(need);
+    bool ok = need != 0 && GetTokenInformation(token, TokenIntegrityLevel, buf.data(), need, &need) != FALSE;
+    if (ok) {
+        const PSID sid = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf.data())->Label.Sid;
+        const UCHAR parts = *GetSidSubAuthorityCount(sid);
+        ok = parts != 0;
+        if (ok) rid = *GetSidSubAuthority(sid, static_cast<DWORD>(parts - 1));
+    }
+    CloseHandle(token);
+    return ok;
+}
+
 namespace {
 
 // `headroom blow --fire --only-under PID[,PID...]`: end those trees, here, in this process. No
@@ -479,26 +607,10 @@ namespace {
 int fire_under(const std::vector<Key>& scope, int max_targets) {
     // A root must be a tree to end: not the desktop, not headroom, and not something this very
     // command runs under.
-    std::vector<uint8_t> scratch;
-    Table table;
-    if (!take(table, scratch)) {
-        std::fputs("headroom blow: the process table could not be read\n", stderr);
-        return 2;
-    }
-    std::vector<Key> above;  // this process and everything above it
-    for (int at = table.find(GetCurrentProcessId()), hops = 0; at >= 0 && hops < 512; at = table.procs[static_cast<size_t>(at)].parent, ++hops)
-        above.push_back(table.procs[static_cast<size_t>(at)].key);
-    for (const Key& root : scope) {
-        const int i = table.find(root);
-        const std::wstring image = i >= 0 ? table.procs[static_cast<size_t>(i)].image : std::wstring();
-        const char* why = i < 0                                                           ? "is not running"
-                          : is_headroom(image) || is_desktop_image(image)                 ? "is the desktop itself or headroom: not a tree to end"
-                          : std::find(above.begin(), above.end(), root) != above.end()    ? "is this command or something it runs under"
-                                                                                           : nullptr;
-        if (why != nullptr) {
-            std::fprintf(stderr, "headroom blow: process %lu (%s) %s; nothing was ended\n", root.pid, utf8(image).c_str(), why);
-            return 1;
-        }
+    const std::string refused = blow_roots_refused(scope, {GetCurrentProcessId()});
+    if (!refused.empty()) {
+        std::fprintf(stderr, "headroom blow: %s; nothing was ended\n", refused.c_str());
+        return refused.find("could not be read") != std::string::npos ? 2 : 1;
     }
     BlowRules rules;  // no exemption list: the tree was named by hand
     rules.scope = scope;
@@ -517,16 +629,57 @@ int fire_under(const std::vector<Key>& scope, int max_targets) {
     std::printf("ended %d of %d process(es), %s of private memory, in %.0f ms and %d pass(es)", r.ended, r.targets, gib(r.bytes).c_str(),
                 r.seconds * 1000.0, r.passes);
     if (r.critical != 0) std::printf("; %d left alone (Windows marks them critical)", r.critical);
-    if (r.could_not != 0) std::printf("; %d could not be ended and run on", r.could_not);
+    if (r.could_not != 0) std::printf("; %d could not be ended", r.could_not);
+    if (r.orphans != 0) std::printf("; %d of them found by their dead parent", r.orphans);
     std::printf("\n");
     for (const std::wstring& s : r.survivors) std::printf("  still there: %s\n", utf8(s).c_str());
     return r.could_not == 0 && r.survivors.empty() ? 0 : 2;
 }
 
+// Asks the daemon on this pipe: a scoped blow (`scope` given), or for the whole session (none) the
+// panel at its question, which only a human pressing and holding BLOW NOW for a second fires
+// (the review of the blow's wiring, 2; D61). The daemon decides; this only carries the request and
+// prints the answer.
+int fire_by_daemon(const std::vector<Key>& scope, int max_targets) {
+    std::string pids;
+    for (const Key& k : scope) pids += (pids.empty() ? "" : ",") + std::to_string(k.pid);
+    Line req = Line().s("op", "blow").i("max", max_targets);
+    if (pids.empty())
+        req.b("confirm", true);  // the session form's --yes; a scoped request carries none
+    else
+        req.s("scope", pids);
+    std::string reply;
+    const Call call = pipe_call(req.str(), reply, 60000);
+    Flat r;
+    if (call != Call::Ok || !Flat::parse(reply, r)) {
+        std::fputs(call == Call::NoServer ? "headroom blow: no daemon answers on this pipe; a blow of the whole session is fired by the "
+                                            "daemon, which holds the journal and the guard (start it, or use the tray)\n"
+                                          : "headroom blow: the daemon did not answer\n",
+                   stderr);
+        return 2;
+    }
+    if (!r.boolean("ok")) {
+        std::fprintf(stderr, "headroom blow: refused by the daemon: %s\n", r.str("error").c_str());
+        return 1;
+    }
+    if (r.boolean("panel")) {
+        std::puts("the emergency blow's panel is open at its question, by the tray: pressing and holding BLOW NOW for a\n"
+                  "second fires it; Cancel or Escape closes it. Nothing is fired from the command line.");
+        return 0;
+    }
+    std::printf("the daemon ended %lld of %lld process(es), %s of private memory, in %lld ms and %lld pass(es); %lld suspended first",
+                static_cast<long long>(r.i64("ended")), static_cast<long long>(r.i64("targets")), gib(r.u64("bytes")).c_str(),
+                static_cast<long long>(r.i64("ms")), static_cast<long long>(r.i64("passes")), static_cast<long long>(r.i64("suspended_first")));
+    if (r.i64("could_not") != 0) std::printf("; %lld could not be ended", static_cast<long long>(r.i64("could_not")));
+    if (!r.str("stopped").empty()) std::printf("; it stopped: %s", r.str("stopped").c_str());
+    std::printf("\n");
+    return r.i64("could_not") == 0 && r.str("stopped").empty() ? 0 : 2;
+}
+
 }  // namespace
 
 int cmd_blow(int argc, char** argv) {
-    bool list = false, all = false, json = false, fire = false, bad = argc < 3;
+    bool list = false, all = false, json = false, fire = false, via_daemon = false, yes = false, bad = argc < 3;
     std::vector<Key> under;
     int max_targets = 64;
     for (int i = 2; i < argc && !bad; ++i) {
@@ -539,6 +692,10 @@ int cmd_blow(int argc, char** argv) {
             json = true;
         else if (a == "--fire")
             fire = true;
+        else if (a == "--daemon")
+            via_daemon = true;
+        else if (a == "--yes")
+            yes = true;
         else if (a == "--max" && i + 1 < argc)
             max_targets = std::atoi(argv[++i]);
         else if (a == "--only-under" && i + 1 < argc) {
@@ -562,21 +719,31 @@ int cmd_blow(int argc, char** argv) {
     }
     if (bad || list == fire || max_targets < 1 || max_targets > 5000 || (fire && (json || all))) {
         std::fputs("usage: headroom blow --list [--all] [--json] [--only-under PID[,PID...]]\n"
-                   "       headroom blow --fire --only-under PID[,PID...] [--max N]\n"
+                   "       headroom blow --fire --only-under PID[,PID...] [--max N] [--daemon]\n"
+                   "       headroom blow --fire --yes\n"
                    "  --list  What the emergency blow would end right now, and what would survive it. It ends nothing.\n"
                    "          The exemption list is `[blow] keep` in the config (`headroom config`). --all prints every process.\n"
                    "  --fire --only-under  Ends those trees: each process named and everything descended from it, and nothing\n"
                    "          else. Never the desktop, headroom, or a process of another user or session. It refuses when the\n"
-                   "          trees hold more than --max processes (64 unless given).\n"
-                   "  Firing on the whole session is not built: it comes after stage 2, from the tray and a hotkey.\n",
+                   "          trees hold more than --max processes (64 unless given). With --daemon the daemon does it,\n"
+                   "          suspending each first under its journal; without, this command does it alone.\n"
+                   "  --fire --yes  Opens THE EMERGENCY BLOW's panel at its question; nothing is fired from here. Pressing\n"
+                   "          and holding BLOW NOW for a second then ends everything in your session but the desktop,\n"
+                   "          headroom and your exemption list at once, and shuts WSL down: unsaved work is lost.\n"
+                   "          Refused to a process in the bucket, under a coding-harness session or in another session,\n"
+                   "          and when the daemon has no tray. The tray's EMERGENCY BLOW button and the [hotkeys] blow\n"
+                   "          key are the other ways to open the panel.\n",
                    stderr);
         return 1;
     }
+    if (fire && under.empty() && yes) return fire_by_daemon({}, 0);  // the whole session: the daemon decides
+    if (fire && !under.empty() && via_daemon) return fire_by_daemon(under, max_targets);
     if (fire) {
         if (under.empty()) {
-            std::fputs("headroom blow: firing on the whole session is not built yet. It comes after stage 2 (docs/ROADMAP.md), and then\n"
-                       "from the tray and a hotkey: the user's own hands. `headroom blow --list` shows what it would end, and\n"
-                       "`headroom blow --fire --only-under PID` ends one tree.\n",
+            std::fputs("headroom blow: the emergency blow ends everything in your session but the desktop, headroom and your\n"
+                       "exemption list, at once: unsaved work is lost. To open its panel at the question, add --yes (only\n"
+                       "pressing and holding BLOW NOW for a second fires it); `headroom blow --list` shows what it would\n"
+                       "end. `headroom blow --fire --only-under PID` ends one tree.\n",
                        stderr);
             return 5;
         }
@@ -746,6 +913,11 @@ struct Made {
 }  // namespace
 
 void selftest_blow(Checks& c) {
+    {
+        DWORD rid = 0;
+        check(c, process_integrity(GetCurrentProcess(), rid) && rid >= SECURITY_MANDATORY_LOW_RID && rid <= SECURITY_MANDATORY_PROTECTED_PROCESS_RID,
+              "blow: a process's integrity level is read from its token (the daemon's scoped form compares the caller's with its own)");
+    }
     Made m;
     const int system = m.add(4, -1, L"System", L"", false, false, false);
     const int service = m.add(700, -1, L"svchost.exe", L"C:\\Windows\\System32\\svchost.exe", false, false);
@@ -834,8 +1006,9 @@ void selftest_blow(Checks& c) {
           "blow: what the shell's own panes started is part of the desktop; the same helper under an ordinary program is not");
     check(c, is(disk_tool, Fate::Working) && is(magnifier, Fate::Desktop),
           "blow: a disk tool at work is not cut off, and what some people need to use the machine at all stays");
-    check(c, orphan_of(150, 100, 200) && !orphan_of(250, 100, 200) && !orphan_of(50, 100, 200) && !orphan_of(150, 100, 0),
-          "blow: a parentless process counts as a target's child only if it was started while that target lived");
+    check(c, orphan_of(150, 100, 200) && !orphan_of(250, 100, 200) && !orphan_of(50, 100, 200) && !orphan_of(150, 100, 0) &&
+                 !orphan_of(100, 100, 200) && !orphan_of(200, 100, 200),
+          "blow: a parentless process counts as a target's child only if it was started strictly inside that target's life");
 
     // ---- firing, on two small trees of the selftest's own: a cmd and the ping it runs, no window.
     struct Tree {
@@ -882,11 +1055,12 @@ void selftest_blow(Checks& c) {
         if (t.pi.hProcess != nullptr) CloseHandle(t.pi.hProcess);
         t.pi.hProcess = nullptr;
     };
-    Tree a, b;
-    if (!start(a) || !start(b)) {
-        check(c, false, "blow: two test trees start");
+    Tree a, b, cc;
+    if (!start(a) || !start(b) || !start(cc)) {
+        check(c, false, "blow: three test trees start");
         end(a);
         end(b);
+        end(cc);
         return;
     }
     Freezer ledger;
@@ -927,6 +1101,36 @@ void selftest_blow(Checks& c) {
                  over.targets == 0 && alive(b.root) && alive(b.ping) && !held(b.root) && ledger.size() == 0,
           "blow: an empty scope, a scope given with the whole session, and a plan above its limit each end nothing");
 
+    // A target that cannot be ended (the selftest's stand-in for one: no_end) must come back out of
+    // its suspension exactly once. The root is given a suspension of the selftest's own first, as a
+    // debugger or the user might hold one: after the blow that one, and only that one, is left.
+    BlowOptions spare = opt;
+    spare.no_end = true;
+    nt::suspend_process(b.pi.hProcess);
+    const BlowReport spared = blow_fire(rb, spare, ledger);
+    const bool once_only = held(b.root) && !held(b.ping);
+    nt::resume_process(b.pi.hProcess);
+    check(c, spared.fired && spared.suspended_first >= 2 && spared.ended == 0 && spared.could_not >= 2 && once_only && !held(b.root) &&
+                 alive(b.root) && alive(b.ping) && ledger.size() == 0 && spared.survivors.size() >= 2,
+          "blow: what it suspended and could not end is resumed through the same handle, exactly once, and nothing stays in the ledger");
+
+    // A tree that another pause of headroom's holds (the memory ladder's, or `headroom pause`): the
+    // blow does not suspend it a second time; what it cannot end stays with that pause, and it
+    // says so; what it ends leaves that pause's records.
+    BlowRules rcs;
+    rcs.scope = {cc.root};
+    const std::vector<DWORD> cc_pids{cc.root.pid, cc.ping.pid};
+    ledger.freeze(cc.root, [&] { return cc_pids; }, [] { return true; });
+    const BlowReport paused = blow_fire(rcs, spare, ledger);
+    bool said = !paused.survivors.empty();
+    for (const std::wstring& s : paused.survivors) said = said && s.find(L"still paused") != std::wstring::npos;
+    check(c, ledger.count(cc.root) == 2 && paused.suspended_first == 0 && paused.could_not >= 2 && said && held(cc.root) && held(cc.ping),
+          "blow: a tree another pause holds is not suspended again; what the blow cannot end stays paused, and it says so");
+    const BlowReport through = blow_fire(rcs, opt, ledger);
+    check(c, through.fired && through.suspended_first == 0 && through.ended >= 2 && WaitForSingleObject(cc.pi.hProcess, 3000) == WAIT_OBJECT_0 &&
+                 !alive(cc.ping) && ledger.size() == 0,
+          "blow: and when it does end such a tree, the other pause's records go with it");
+
     BlowOptions bare = opt;
     bare.persist = [] { return false; };
     const BlowReport plain = blow_fire(rb, bare, ledger);
@@ -935,6 +1139,7 @@ void selftest_blow(Checks& c) {
           "blow: with the journal unwritable it suspends nothing and still ends the tree (D50)");
     end(a);
     end(b);
+    end(cc);
 }
 
 }  // namespace headroom

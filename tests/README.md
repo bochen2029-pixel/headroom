@@ -12,7 +12,7 @@ code they test.
 | `probe.cpp` | The latency probe of §12: scheduling (10 ms high-resolution timer, lateness), UI round trip, and with `--spawn` the time to create and finish a trivial process. p50, p95, p99, max per second. It resets itself to Normal priority, every logical processor, normal memory and I/O priority, and no power throttling, so it measures the user's side even from a heavy shell. | `--seconds S` | S at most 86400 | quiet; smoke-tested 2026-11-27 |
 | `burn.cpp` | CPU burner: N spinning threads. `--priority` and `--affinity` set its own class and mask; without them it keeps what it inherited, so under `headroom run` it stays demoted and fenced. It reports the class and mask it actually ran at. | `--threads N --seconds S` | N at most 256, S at most 3600; Ctrl+C stops it | **load**: run by `t7-levels.ps1` |
 | `eat.cpp` | Memory eater: commits and touches memory in 16 MB chunks at a rate, holds it, frees it. | `--mb N --cap-mb C --rate MBPS --seconds S` | Refuses N above C and C above half of RAM; stops allocating once system commit passes 85% | **load**: compiled, dry-run checked, never run |
-| `fill.cpp` | Disk writer: 64 MB delete-on-close files in a new folder, at a rate, held, then deleted. | `--dir D --mb N --seconds S` | Refuses the system volume, a write that would leave under 20 GiB free (`--min-free-gb`), N above 100 GiB | **load**: compiled, dry-run checked, never run |
+| `fill.cpp` | Disk writer: 64 MB delete-on-close files in a new folder, at a rate, held, then deleted. | `--dir D --mb N --seconds S` | Refuses the system volume, a write that would leave under 20 GiB free (`--min-free-gb`; 0 only on a volume under 4 GiB, which is what `pressure.ps1` makes), N above 100 GiB | **load**: compiled, dry-run checked, never run |
 | `disk.cpp` | The disk side of T3 part two: `--writer` (one file, unbuffered write-through 1 MB writes and reads, at a chosen I/O priority, deleted on close), `--reader` (random 4 KB unbuffered reads every 5 ms, each timed), `--make` (the reader's file). | `--writer DIR --mb N --io L --seconds S`, `--reader FILE --seconds S` | Refuses the system volume and any write that would leave under `--min-free-gb` (20) free; N at most 8192 MB, S at most 600 | **load**: run by `t3-io.ps1` |
 | `spawn.cpp` | Process storm: N chains of D short-lived processes, each child without a console. | `--count N --depth D --lifetime-ms L` | N×D at most 2000, D at most 8, L at most 60000 | **load**: run by `storm.ps1` |
 
@@ -43,6 +43,54 @@ waits), and requests in the window after a stopping daemon's final restore (refu
 those use test knobs the daemon reads only when it is not on the default pipe:
 `HEADROOM_TEST_GUARD_HOLD_MS` and `HEADROOM_TEST_STOP_HOLD_MS`. 45 checks.
 
+`ladder.ps1` covers stage 2 as wired into the daemon: the memory ladder (spec 9) and the disk
+watch (spec 11.1), every transition up and down, driven by SCRIPTED sensors. A file stands in
+for the memory counters (`HEADROOM_TEST_MEMORY`) and another for the volumes' free space
+(`HEADROOM_TEST_DISK`, a volume `T:\` that does not exist); a daemon on the default pipe ignores
+both. Eight sections, `-Only a` to `-Only h` runs one: (a) the status and the log, (b) the gate,
+(c) the squeeze and what a restore puts back, (d) pause and resume, with the D41 refusal, (e) the
+disk watch's writers, (f) `HEADROOM_TEST_MEMORY_SHIFT`, the knob `pressure.ps1` uses (the real
+counters with a number of bytes taken off what is available; with an empty bucket, so the ladder
+has nothing to act on; skipped when under 14 GiB is available), (g) the checks for the review of
+stage 2 and of its fixes, (h) D59: memory read at every tick of the daemon, and a fall through half
+the margin that pauses the newest tree at once. Quiet: there is no memory or disk
+pressure at all; test daemons at Normal priority on a test pipe, state folder and config file;
+`--act` scoped to its own stand-ins; the only suspensions are of trees it started, each resumed by
+the daemon, its guard or the script; its "writers" rewrite one 1 MiB file each. 127 checks, about
+nine minutes (2026-12-03 01:21, with D59: `ladder-d59.txt`).
+
+`pressure.ps1` is stage 2's acceptance under REAL pressure, and **needs the operator's go-ahead
+for each run**: it runs `eat.exe` and `fill.exe`. Two forms need none: `-Plan` prints what a run
+would do with the moment's numbers and changes nothing; `-Rehearse` is quiet (the memory phase's
+whole course with a ping tree in place of the eater: a test daemon that is told memory is already
+short squeezes and pauses that tree; 14 checks, about 40 s). The real run has two phases, `-Only
+memory` or `-Only disk` runs one. `-Only memory` is ONE eater run; a second, faster one
+(`-FastSeenGiB 6 -FastMarginGiB 5 -FastEatMB 6144 -FastRateMBps 2048`), in which the value the daemon
+sees would reach zero before a pause that waited the 3 s hold (the falsifier's case, D59), runs only
+with `-Only memory-fast`, its own go-ahead. The CPU load is read again before each run. Each run
+prints its DECISION LATENCY (the first sample below half the margin to the suspension, by the
+daemon's log) and its RETURN TIME (the suspension to the first sample back above the line).
+`eat.exe` paces against an absolute schedule since D59 (it reached about half its rate before),
+starts the schedule again after a stall instead of eating its backlog unpaced, checks the commit
+ceiling every eight chunks, and reports the rate it reached without the stalls.
+Memory: a test daemon with `HEADROOM_TEST_MEMORY_SHIFT` sees about 9 GiB available where the
+machine has far more; a 6 GiB eater through `headroom run`, at about 1 GiB/s, then crosses the
+gate, squeeze and pause lines for real while the machine keeps tens of GiB. It takes up to 6 GiB
+of real memory and commit for at most 105 s. Judged: the value the daemon sees does not stay
+below half the margin for more than 5 s; every transition is logged with its reason; nothing
+outside the tree was paused, trimmed or lowered (the log's and the journal's PIDs, and a
+comparison of every other process before, during and after).
+Disk: a 1 GiB virtual disk file under `%TEMP%`, made and given the letter `V:` by a diskpart
+script and detached and deleted in `finally`; the daemon watches only that letter (warn 300 MiB,
+critical 150 MiB); a ballast file, then `fill.exe` through `headroom run` at 20 MB/s. Judged:
+paused at the critical line, stays paused, writes again once the ballast is deleted. About 90 s;
+nothing else is written to C: or D:.
+It refuses to run when the machine is over 30% busy, when C: has under 30 GiB free, when
+`QUIET_BOX.flag` exists, when under 20 GiB would stay available with the eater running, or when
+the drive letter is taken. First real run, by the main session on 2026-12-03 at 01:00: disk 15 of
+15 (F43); memory 15 of 16, the 5 s item not met at 8.0 s (F42), which D59 answers. The fast run and
+the paced eater have not run yet.
+
 `fleet.ps1` is the product end to end on a realistic load: stand-in harness sessions whose tool
 calls run MSVC compiles of this repo's sources (`-Workload long`: a `/MP4` build per call;
 `short`: one file per call; `-FastEnv`: the compiler starts within milliseconds of its shell),
@@ -63,7 +111,7 @@ captures the screen only inside the flyout's rectangle, and not while the sessio
 Quiet in load; it shows a second tray icon and a flyout for about half a minute. It begins with the
 panel: `headroom ui --demo` runs the tray icon and the panel by themselves, and the test posts to its
 windows what Windows would post for a left click on the icon, for clicks on EMERGENCY BLOW, Cancel
-and BLOW NOW, and for the blow's hotkey; the demo's button only prints. 24 checks.
+and BLOW NOW, and for the blow's hotkey; the demo's button only prints. 25 checks.
 
 `desk.ps1` is the checks that need the desktop itself, unlocked and with nobody at the keyboard:
 away and back, the focus exemption, `Ctrl+Alt+VolumeUp` as the knob (T5), and `ui.ps1` with real
@@ -156,4 +204,11 @@ about 200 idle pings, and a loop that starts five short pings every second) is e
 `headroom blow --fire --only-under`, and a control tree beside it must run on. It also tries the
 refusals (a tree above the limit, the desktop as a root, a root the command runs under, the whole
 session), each of which must end nothing. **Needs go-ahead**: a couple of hundred process starts.
-Run 2026-12-02: 215 processes ended in 131 ms, 15 checks pass (F39).
+Run 2026-12-02: 215 processes ended in 131 ms, 12 checks pass (F39).
+`blow.ps1 -InputOnly` is QUIET and needs no go-ahead: no tree and no scoped blow; one idle ping as
+the control, a stand-in named explorer.exe (a copy of cmd.exe) refused as a root, and a test daemon
+with a tray, its panel for a few seconds and a blow key bound to Ctrl+Alt+Shift+F20 if that chord is
+free. `--fire --yes` must fire nothing (it walks the gates; under a coding-harness session the last
+one refuses, else the panel opens); posted WM_HOTKEY messages open the panel at most; posted and sent
+clicks on BLOW NOW and EMERGENCY BLOW fire nothing (the review of the wiring's fixes, E1 to E3).
+8 checks. The cleanup, in both modes, ends only what the script started, by PID and creation time.

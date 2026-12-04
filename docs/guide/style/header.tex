@@ -1,0 +1,174 @@
+% header.tex: the typography of the Headroom guide (pandoc -H).
+%
+% Built on a general Markdown, pandoc and XeLaTeX method: Liberation Serif body, Liberation Sans headings, tables
+% and running heads, Liberation Mono code at 86%, letter paper, 1in/1.05in margins, 1.07 line
+% spacing, 5pt paragraph skip, no indent, microtype, floats held in place, small sans tables, small
+% code with fvextra line breaking. Added for this book: an accent color, part pages, chapters that
+% start on a new page, a styled contents page, callout boxes (used through boxes.lua), shaded code
+% blocks and TikZ for the diagrams.
+%
+% The guide's version and date live here, once; the cover and the running head use them.
+\newcommand{\hrversion}{0.1.11}
+\newcommand{\hrdate}{December 3, 2026}
+
+% ---- fonts and page
+\usepackage{fontspec}
+\setmainfont{Liberation Serif}
+\setsansfont{Liberation Sans}
+\setmonofont[Scale=0.86]{Liberation Mono}
+\usepackage[letterpaper,top=1in,bottom=1in,left=1.05in,right=1.05in,headheight=14pt]{geometry}
+
+% ---- colors: the tray icon's green, darkened for print, and the blow's red
+\usepackage{xcolor}
+\definecolor{hraccent}{HTML}{1A6B3A}
+\definecolor{hrgreen}{HTML}{2EA043}
+\definecolor{hrred}{HTML}{B42318}
+\definecolor{hrink}{HTML}{1F2328}
+\definecolor{hrgray}{HTML}{57606A}
+\definecolor{hrrule}{HTML}{C9CED6}
+\definecolor{hrnotebg}{HTML}{F1F7F2}
+\definecolor{hrwarnbg}{HTML}{FCF0EE}
+\definecolor{hrstatus}{HTML}{3D5A80}
+\definecolor{hrstatusbg}{HTML}{F2F5F9}
+\definecolor{hrcodebg}{HTML}{F6F8FA}
+\definecolor{hrslate}{HTML}{546E8C}
+
+% ---- running heads: the version and the part on the left, the chapter on the right
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0.4pt}
+% (A rule, not a box: a box would be a second line in the header, with a baseline skip above it.)
+\renewcommand{\headrule}{{\color{hrrule}\hrule height\headrulewidth width\headwidth\vskip-\headrulewidth}}
+\def\hrheadpart{}
+% (\leavevmode first: a \color at the start of a field would open an empty line, plus \parskip.)
+\fancyhead[L]{\leavevmode\small\sffamily\color{hrgray}Headroom \hrversion\ifx\hrheadpart\empty\else\enspace\textperiodcentered\enspace\hrheadpart\fi}
+\fancyhead[R]{\leavevmode\small\sffamily\color{hrgray}\nouppercase{\leftmark}}
+\fancyfoot[C]{\leavevmode\small\sffamily\color{hrgray}\thepage}
+\fancypagestyle{plain}{\fancyhf{}\renewcommand{\headrulewidth}{0pt}\fancyfoot[C]{\leavevmode\small\sffamily\color{hrgray}\thepage}}
+
+% ---- headings: every chapter (a section here) starts on a new page
+\usepackage{needspace}
+\usepackage{titlesec}
+\newcommand{\sectionbreak}{\clearpage}
+\titleformat{\section}[block]{\sffamily\bfseries\fontsize{20}{24}\selectfont\color{hrink}}{\color{hraccent}\thesection}{0.55em}{}[{\vspace{5pt}\color{hraccent}\titlerule[1pt]}]
+\titleformat{name=\section,numberless}[block]{\sffamily\bfseries\fontsize{20}{24}\selectfont\color{hrink}}{}{0pt}{}[{\vspace{5pt}\color{hraccent}\titlerule[1pt]}]
+\titleformat{\subsection}{\needspace{5\baselineskip}\sffamily\bfseries\large\color{hrink}}{\color{hraccent}\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\needspace{4\baselineskip}\sffamily\bfseries\normalsize\color{hrink}}{\color{hraccent}\thesubsubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{4pt}{18pt}
+\titlespacing*{\subsection}{0pt}{16pt plus 4pt minus 2pt}{6pt}
+\titlespacing*{\subsubsection}{0pt}{12pt plus 3pt minus 2pt}{3pt}
+
+% ---- body text
+\usepackage{setspace}
+\setstretch{1.07}
+\setlength{\parskip}{5pt plus 1pt}
+\setlength{\parindent}{0pt}
+\usepackage{microtype}
+% A technical text has long unbreakable names (paths, flags, API calls): a slightly looser line is
+% better than one that runs into the margin.
+\tolerance=1000
+\setlength{\emergencystretch}{3em}
+\usepackage{float}
+\floatplacement{figure}{H}
+\usepackage{caption}
+\captionsetup{font={small,color=hrgray},labelfont={sf,bf,color=hrink},skip=6pt}
+\usepackage{array}
+\renewcommand{\arraystretch}{1.18}
+\usepackage{etoolbox}
+\AtBeginEnvironment{longtable}{\small\sffamily}
+\AtBeginEnvironment{verbatim}{\small}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=3pt,parsep=0pt}
+\setlist[itemize]{label={\color{hraccent}\textbullet}}
+
+% ---- part pages, and the appendices' part page
+\newcommand{\hrpartpage}[3]{% #1 label (PART I), #2 title, #3 what the part holds
+  \clearpage
+  \thispagestyle{empty}%
+  \vspace*{1.8in}%
+  {\sffamily\bfseries\large\color{hraccent}#1\par}%
+  \vspace{10pt}%
+  {\color{hraccent}\rule{\textwidth}{1.2pt}\par}%
+  \vspace{20pt}%
+  {\sffamily\bfseries\fontsize{34}{40}\selectfont\color{hrink}#2\par}%
+  \vspace{24pt}%
+  \begin{minipage}{0.84\textwidth}\setstretch{1.15}\large\color{hrgray}#3\end{minipage}\par
+  \clearpage}
+\newcommand{\hrpart}[3]{% #1 roman numeral, #2 title, #3 what the part holds
+  \clearpage
+  \gdef\hrheadpart{#2}%
+  \phantomsection
+  \addcontentsline{toc}{part}{Part #1\enspace\textperiodcentered\enspace #2}%
+  \hrpartpage{PART #1}{#2}{#3}}
+\newcommand{\hrappendices}[1]{% #1 what the appendices hold
+  \clearpage
+  \gdef\hrheadpart{Appendices}%
+  \phantomsection
+  \addcontentsline{toc}{part}{Appendices}%
+  \hrpartpage{REFERENCE}{Appendices}{#1}%
+  \appendix
+  \titleformat{\section}[block]{\sffamily\bfseries\fontsize{20}{24}\selectfont\color{hrink}}{\color{hraccent}Appendix~\thesection}{0.55em}{}[{\vspace{5pt}\color{hraccent}\titlerule[1pt]}]}
+
+% ---- the contents page
+\usepackage{tocloft}
+\renewcommand{\cfttoctitlefont}{\sffamily\bfseries\fontsize{20}{24}\selectfont\color{hrink}}
+\setlength{\cftbeforetoctitleskip}{4pt}
+\setlength{\cftaftertoctitleskip}{14pt}
+\renewcommand{\cftpartfont}{\sffamily\bfseries\color{hraccent}}
+\renewcommand{\cftpartpagefont}{\sffamily\bfseries\color{hraccent}}
+\setlength{\cftbeforepartskip}{13pt}
+\renewcommand{\cftsecfont}{\sffamily}
+\renewcommand{\cftsecpagefont}{\sffamily}
+\renewcommand{\cftsecleader}{\cftdotfill{\cftdotsep}}
+\setlength{\cftbeforesecskip}{3.5pt}
+\renewcommand{\cftsubsecfont}{\small}
+\renewcommand{\cftsubsecpagefont}{\small}
+\setlength{\cftsecnumwidth}{2.4em}
+\pretocmd{\tableofcontents}{\setlength{\parskip}{0pt plus 1pt}\thispagestyle{plain}}{}{}
+
+% ---- callout boxes (boxes.lua turns ::: note, ::: warning and ::: status into these)
+\usepackage[most]{tcolorbox}
+\tcbset{hrbase/.style={breakable, enhanced, boxrule=0pt, leftrule=2.6pt, sharp corners,
+  left=10pt, right=10pt, top=7pt, bottom=7pt, before skip=10pt plus 2pt, after skip=10pt plus 2pt,
+  parbox=false, before upper app={\setlength{\parskip}{4pt plus 1pt}}}}
+\newtcolorbox{hrnote}[1]{hrbase, colback=hrnotebg, colframe=hraccent,
+  before upper={{\sffamily\bfseries\small\color{hraccent}#1}\par\vspace{2pt}}}
+\newtcolorbox{hrwarning}[1]{hrbase, colback=hrwarnbg, colframe=hrred,
+  before upper={{\sffamily\bfseries\small\color{hrred}#1}\par\vspace{2pt}}}
+\newtcolorbox{hrstatus}[1]{hrbase, colback=hrstatusbg, colframe=hrstatus,
+  before upper={{\sffamily\bfseries\small\color{hrstatus}#1}\par\vspace{2pt}}}
+
+% ---- inline code may break after a separator (\ / _ - . , + : =) when a line needs it: boxes.lua
+% puts \hrbrk there in every long piece of inline code, so long paths, option names and
+% identifiers wrap instead of running into the margin, in tables above all. No hyphen is added.
+\DeclareRobustCommand{\hrbrk}{\penalty100\relax}
+
+% ---- code: small, wrapped, on a light ground
+\usepackage{fvextra}
+\fvset{breaklines=true,breakanywhere=true,fontsize=\footnotesize}
+\newtcolorbox{hrcode}{breakable, enhanced, colback=hrcodebg, colframe=hrrule, boxrule=0.4pt, arc=1.5pt,
+  left=6pt, right=6pt, top=2pt, bottom=2pt, before skip=6pt plus 2pt, after skip=8pt plus 2pt}
+\ifdefined\Shaded
+  \renewenvironment{Shaded}{\begin{hrcode}}{\end{hrcode}}
+\else
+  \newenvironment{Shaded}{\begin{hrcode}}{\end{hrcode}}
+\fi
+
+% ---- diagrams
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc,decorations.pathreplacing,fit,backgrounds}
+
+% ---- links, PDF metadata and bookmarks
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=black,urlcolor=hraccent,citecolor=black}
+\AtBeginDocument{\hypersetup{urlcolor=hraccent,
+  pdftitle={Headroom \hrversion: User, Administrator and Developer Guide},
+  pdfauthor={Bo Chen},
+  pdfsubject={A foreground-first resource governor for Windows 11},
+  pdfkeywords={Windows 11, resource governor, process priority, CPU affinity, job objects},
+  bookmarksopen=true,bookmarksopenlevel=0}}
+
+% From that general method (the log only, never the page): report every glyph the
+% fonts lack, so typeset.sh can count those reports in the log.
+\tracinglostchars=2

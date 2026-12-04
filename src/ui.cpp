@@ -330,6 +330,7 @@ void paint_panel(HDC dc, const RECT& rc, const UiState& s, bool confirming, int 
     const HFONT caption_font = CreateFontW(-px(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                     CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     const HBRUSH red = CreateSolidBrush(RGB(196, 43, 28)), gray = CreateSolidBrush(RGB(70, 72, 78));
+    const HBRUSH dark = CreateSolidBrush(RGB(118, 26, 17));  // the hold's fill: the same red, at 60% of its brightness
     const HGDIOBJ old_font = SelectObject(dc, big);
     const HGDIOBJ old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
     const HGDIOBJ old_brush = SelectObject(dc, red);
@@ -342,21 +343,45 @@ void paint_panel(HDC dc, const RECT& rc, const UiState& s, bool confirming, int 
         SetTextColor(dc, RGB(255, 255, 255));
         DrawTextW(dc, text, -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     };
+    // The red button that fires: while it is held, a darker red sweeps over it from the left, as far
+    // as the hold has come; held a second, it says LET GO TO BLOW. Firing does not look at this.
+    const auto firing_button = [&](const RECT& b, const wchar_t* text) {
+        const double f = std::clamp(s.blow.hold, 0.0, 1.0);
+        SelectObject(dc, red);
+        RoundRect(dc, b.left, b.top, b.right, b.bottom, px(8), px(8));
+        if (f > 0) {
+            const int edge = b.left + static_cast<int>(std::lround(f * static_cast<double>(b.right - b.left)));
+            const int saved = SaveDC(dc);
+            IntersectClipRect(dc, b.left, b.top, edge, b.bottom);
+            SelectObject(dc, dark);
+            RoundRect(dc, b.left, b.top, b.right, b.bottom, px(8), px(8));
+            RestoreDC(dc, saved);
+        }
+        RECT t = b;
+        SetTextColor(dc, RGB(255, 255, 255));
+        DrawTextW(dc, f >= 1.0 ? L"LET GO TO BLOW" : text, -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    };
+    // What fires is a press held a second on the red button (D61), and the caption says so.
     wchar_t caption[160];
     if (!confirming) {
-        button(at.blow, red, L"EMERGENCY BLOW");
-        if (s.blow.would_end > 0)
+        firing_button(at.blow, L"EMERGENCY BLOW");  // its fill shows only when it fires (confirm = false)
+        if (s.blow.fires_here) {  // [blow] confirm = false: this button fires
+            if (s.blow.counted && s.blow.would_end > 0)
+                swprintf_s(caption, L"hold EMERGENCY BLOW for a second \x00B7 ends %d programs", s.blow.would_end);
+            else
+                wcscpy_s(caption, L"hold EMERGENCY BLOW for a second");
+        } else if (!s.blow.counted) {  // shown first, counted after (the review of the wiring's fixes, C)
+            wcscpy_s(caption, L"counting what it would end\x2026");
+        } else if (s.blow.would_end > 0) {
             swprintf_s(caption, L"ends %d programs \x00B7 %.1f GiB back \x00B7 your list survives", s.blow.would_end,
                        static_cast<double>(s.blow.bytes) / (1024.0 * 1024.0 * 1024.0));
-        else
+        } else {
             wcscpy_s(caption, L"ends everything in your session but your list");
+        }
     } else {
-        button(at.now, red, L"BLOW NOW");
+        firing_button(at.now, L"BLOW NOW");
         button(at.cancel, gray, L"Cancel");
-        if (s.blow.would_end > 0)
-            swprintf_s(caption, L"Ends %d programs at once. Unsaved work is lost.", s.blow.would_end);
-        else
-            wcscpy_s(caption, L"Ends everything at once. Unsaved work is lost.");
+        wcscpy_s(caption, L"Hold BLOW NOW for a second. Unsaved work is lost.");
     }
     SelectObject(dc, caption_font);
     SetTextColor(dc, RGB(190, 192, 198));
@@ -367,6 +392,7 @@ void paint_panel(HDC dc, const RECT& rc, const UiState& s, bool confirming, int 
     SelectObject(dc, old_brush);
     DeleteObject(red);
     DeleteObject(gray);
+    DeleteObject(dark);
     DeleteObject(big);
     DeleteObject(caption_font);
 }
@@ -524,10 +550,11 @@ std::vector<uint32_t> render_flyout(const UiState& s, int w, int h, int panel = 
     return out;
 }
 
-// One sheet: every icon state at 16 px (as it is, and enlarged) and 32 px, and four flyouts.
+// One sheet: every icon state at 16 px (as it is, and enlarged) and 32 px, four flyouts, the panel
+// and its question, and the question held (docs/guide/build.py crops it by these places).
 std::vector<uint32_t> preview_sheet(int& w, int& h) {
     w = 840;
-    h = 630;
+    h = 820;
     std::vector<uint32_t> sheet(static_cast<size_t>(w) * static_cast<size_t>(h), 0xFFC9CED6u);
     const auto put = [&](int x0, int y0, const std::vector<uint32_t>& src, int sw, int sh, int zoom) {
         for (int sy = 0; sy < sh; ++sy)
@@ -594,6 +621,13 @@ std::vector<uint32_t> preview_sheet(int& w, int& h) {
     with_button.blow.bytes = 14173392076ull;  // 13.2 GiB
     put(20, 450, render_flyout(with_button, kPanelW, kPanelH, 1), kPanelW, kPanelH, 1);
     put(430, 450, render_flyout(with_button, kPanelW, kPanelH, 2), kPanelW, kPanelH, 1);
+    // The question held: the darker fill over BLOW NOW at 60% of the second, and full, when the
+    // button says LET GO TO BLOW.
+    UiState held = with_button;
+    held.blow.hold = 0.6;
+    put(20, 640, render_flyout(held, kPanelW, kPanelH, 2), kPanelW, kPanelH, 1);
+    held.blow.hold = 1.0;
+    put(430, 640, render_flyout(held, kPanelW, kPanelH, 2), kPanelW, kPanelH, 1);
     return sheet;
 }
 
@@ -606,9 +640,53 @@ bool write_file(const std::wstring& path, const std::vector<uint8_t>& bytes) {
     return ok;
 }
 
-constexpr UINT kMsgTray = WM_APP + 1, kMsgState = WM_APP + 2, kMsgConfig = WM_APP + 3, kMsgStop = WM_APP + 4;
-constexpr UINT_PTR kTimerHide = 1, kTimerTray = 2, kTimerArm = 3;
+constexpr UINT kMsgTray = WM_APP + 1, kMsgState = WM_APP + 2, kMsgConfig = WM_APP + 3, kMsgStop = WM_APP + 4,
+               kMsgBlowPanel = WM_APP + 5;
+constexpr UINT_PTR kTimerHide = 1, kTimerTray = 2, kTimerArm = 3, kTimerHold = 4;
+constexpr UINT kHoldTickMs = 15;  // the hold's fill is redrawn this often while it grows
 constexpr wchar_t kMainClass[] = L"HeadroomUi", kFlyClass[] = L"HeadroomFlyout", kPanelClass[] = L"HeadroomPanel";
+
+constexpr UINT kQuestionMs = 15000;  // the question (BLOW NOW / Cancel) closes by itself after this
+
+// Is the input message being handled now a pointer's (mouse, touch, pen, touchpad) and from the
+// hardware, rather than posted, sent or injected by a program? Both fields are asked: only the
+// device type is documented as reset for a sent message (the review of the wiring's fixes, B2).
+bool from_hardware() {
+    INPUT_MESSAGE_SOURCE src{};
+    if (GetCurrentInputMessageSource(&src) == FALSE || src.originId != IMO_HARDWARE) return false;
+    return src.deviceType == IMDT_MOUSE || src.deviceType == IMDT_TOUCH || src.deviceType == IMDT_PEN ||
+           src.deviceType == IMDT_TOUCHPAD;
+}
+
+// Does a click made at message time `t` answer what the panel shows? Only if that has been drawn,
+// and at least `guard` ms before the click, both on the tick count (GetMessageTime, GetTickCount).
+// Signed: a click made before the drawing, or queued while the UI thread was busy, is never "after"
+// it, however the 32-bit tick wraps. Counted from the drawing, not from the request that showed it:
+// input waits in the queue while the UI thread is busy and paint waits for input, so a quick
+// double-click could otherwise answer a question nobody saw (the final review of the blow, B1).
+bool click_counts(bool drawn, DWORD drawn_at, DWORD t, DWORD guard) {
+    return drawn && static_cast<LONG>(t - drawn_at) >= static_cast<LONG>(guard);
+}
+
+// D61: a whole-session blow fires only by PRESS AND HOLD. Does a press fire? Only one made the
+// guard's time after its button was drawn (by the press's own message time) and held at least
+// `hold` (by the press's and the release's own message times, so a late UI thread changes
+// nothing); across the tick's wrap. A click, either click of a double-click, a press made too soon
+// after the drawing or queued before it: none fires.
+constexpr DWORD kHoldMs = 1000;
+bool hold_fires(bool drawn, DWORD drawn_at, DWORD down_t, DWORD up_t, DWORD guard, DWORD hold) {
+    return click_counts(drawn, drawn_at, down_t, guard) && static_cast<LONG>(up_t - down_t) >= static_cast<LONG>(hold);
+}
+
+// How far a hold has come, 0 to 1, for the fill only (never for firing, which hold_fires decides on
+// the button-up): 0 before and at the press, 1 at and after `hold`, by signed tick arithmetic so
+// that it is right across the 32-bit tick's wrap.
+double hold_progress(DWORD down_t, DWORD now, DWORD hold) {
+    const LONG since = static_cast<LONG>(now - down_t);
+    if (since <= 0) return 0.0;
+    if (hold == 0 || since >= static_cast<LONG>(hold)) return 1.0;
+    return static_cast<double>(since) / static_cast<double>(hold);
+}
 
 }  // namespace
 
@@ -640,12 +718,24 @@ struct Ui::Impl {
     HWND panel = nullptr;
     bool confirming = false;       // the button has been clicked once: BLOW NOW and Cancel are showing
     UiState::Blow panel_blow;      // what a blow would end, read when the panel opened
-    ULONGLONG armed_until = 0;     // the hotkey was pressed once: a second press before this tick fires
+    bool drawn = false;            // what the panel shows now (the question, or the button) has been painted ...
+    DWORD drawn_at = 0;            // ... at this tick: a click counts only from the guard's time after it (B1)
+    bool hw_down = false;          // a hardware button-down on the panel, waiting for its button-up
+    DWORD down_t = 0;              // the message time of that hardware button-down ...
+    int down_on = 0;               // ... and the button it was on (button_at), for press and hold (D61)
+    bool holding = false;          // that press counts, on the button that fires: its fill is drawn (kTimerHold)
+    bool hold_over = false;        // ... and the pointer is over that button now (the capture still reports it)
+    bool blow_registered = false;
 
     void run();
     LRESULT on_message(HWND h, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT panel_message(HWND h, UINT msg, WPARAM wp, LPARAM lp);
     void show_panel(bool confirm);
+    void retitle();
+    int button_at(HWND h, LPARAM lp) const;
+    void start_hold();
+    void refresh_hold();
+    void stop_hold();
     void hide_panel();
     void fire_blow(const char* how);
     void blow_hotkey();
@@ -715,6 +805,7 @@ void Ui::Impl::register_hotkeys() {
     const std::pair<const char*, const std::string*> keys[] = {{"up", &cfg.up}, {"down", &cfg.down}, {"toggle", &cfg.toggle},
                                                                 {"blow", &cfg.blow}};
     std::string rep;
+    blow_registered = false;
     for (int i = 0; i < 4; ++i) {
         UnregisterHotKey(wnd, i + 1);
         Hotkey hk;
@@ -723,8 +814,11 @@ void Ui::Impl::register_hotkeys() {
             result = "not a hotkey";
         } else if (hk.vk == 0) {
             result = "none";
-        } else if (RegisterHotKey(wnd, i + 1, hk.mods, hk.vk)) {
+        } else if (RegisterHotKey(wnd, i + 1, hk.mods | (i == 3 ? static_cast<UINT>(MOD_NOREPEAT) : 0u), hk.vk)) {
+            // The blow's key gives one WM_HOTKEY per press: held past the repeat delay, it would
+            // answer its own question (the review of the blow's wiring, 3).
             result = "ok";
+            if (i == 3) blow_registered = true;  // the blow's WM_HOTKEY counts only while the key is ours
         } else {
             const DWORD e = GetLastError();
             result = e == ERROR_HOTKEY_ALREADY_REGISTERED ? std::string("in use by another program") : "refused (error " + std::to_string(e) + ")";
@@ -804,20 +898,32 @@ void Ui::Impl::menu(int x, int y) {
     } else if (cmd == 500) {
         if (hooks.quit) hooks.quit();
     } else if (cmd == 600) {
-        // The menu's entry is the first click; the panel then asks its one question.
-        if (cfg.blow_confirm)
-            show_panel(true);
-        else
-            fire_blow("the tray's menu");
+        // The menu's entry only ever opens the panel at its question, even with the confirmation
+        // turned off: a menu can be driven by posted messages, the panel's button only by hand.
+        show_panel(true);
     }
 }
 
 // ---- the panel: the status and, under it, EMERGENCY BLOW with its one confirmation
 
+// However it was opened (the tray icon, the menu, the hotkey, `headroom blow --fire --yes`), only a
+// press held a second on its red button fires (D61).
 void Ui::Impl::show_panel(bool confirm) {
     if (panel == nullptr) return;
+    // A request for the question while it is shown changes nothing: no new count, no new guard
+    // time, so a script asking again and again cannot keep BLOW NOW unclickable (the review of the wiring's fixes, D1).
+    if (confirm && confirming && IsWindowVisible(panel)) return;
     confirming = confirm && cfg.blow_button;
-    panel_blow = hooks.blow_look ? hooks.blow_look() : UiState::Blow{};
+    hw_down = false;
+    stop_hold();
+    if (GetCapture() == panel) ReleaseCapture();
+    drawn = false;  // a click counts only from when this is painted (the final review of the blow, B1)
+    if (confirming) SetTimer(panel, kTimerArm, kQuestionMs, nullptr);  // the question closes by itself (D1)
+    retitle();
+    // Shown first, counted after: on a crawling machine the look at the process table can take a
+    // while, and the panel should not wait for it (the review of the wiring's fixes, C).
+    panel_blow = UiState::Blow{};
+    panel_blow.counted = false;
     panel_blow.button = cfg.blow_button;
     const int dpi = dpi_of(panel), w = MulDiv(kPanelW, dpi, 96), hgt = MulDiv(cfg.blow_button ? kPanelH : kFlyH, dpi, 96);
     // Over the tray icon when its place is known, else in the corner by the clock; inside the work area.
@@ -836,14 +942,82 @@ void Ui::Impl::show_panel(bool confirm) {
     SetWindowPos(panel, HWND_TOPMOST, x, wa.bottom - hgt - gap, w, hgt, SWP_SHOWWINDOW | (cfg.quiet_panel ? SWP_NOACTIVATE : 0u));
     if (!cfg.quiet_panel) SetForegroundWindow(panel);  // so that a click elsewhere closes it
     InvalidateRect(panel, nullptr, FALSE);
+    UpdateWindow(panel);  // painted now, "counting"
+    if (hooks.blow_look) panel_blow = hooks.blow_look();
+    panel_blow.counted = true;
+    panel_blow.button = cfg.blow_button;
+    InvalidateRect(panel, nullptr, FALSE);
 }
 
 void Ui::Impl::hide_panel() {
     if (panel == nullptr) return;
     KillTimer(panel, kTimerArm);
     confirming = false;
-    armed_until = 0;
+    retitle();
+    hw_down = false;
+    stop_hold();
+    if (GetCapture() == panel) ReleaseCapture();
+    drawn = false;
     ShowWindow(panel, SW_HIDE);
+}
+
+// The panel's title is not drawn, but screen readers read it, and tests: it says what to hold when
+// there is something to hold (D61).
+void Ui::Impl::retitle() {
+    if (panel == nullptr) return;
+    const wchar_t* t = L"Headroom";
+    if (confirming)
+        t = L"Headroom: the emergency blow's question: hold BLOW NOW for a second to fire it";
+    else if (cfg.blow_button && !cfg.blow_confirm)
+        t = L"Headroom: hold EMERGENCY BLOW for a second to fire it";
+    SetWindowTextW(panel, t);
+}
+
+// Which of the panel's buttons a point in its client area is on: 1 EMERGENCY BLOW, 2 BLOW NOW,
+// 3 Cancel, 0 none.
+int Ui::Impl::button_at(HWND h, LPARAM lp) const {
+    RECT rc{};
+    GetClientRect(h, &rc);
+    const PanelRects at = panel_rects(rc, dpi_of(h));
+    const POINT p{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+    if (!confirming) return PtInRect(&at.blow, p) ? 1 : 0;
+    if (PtInRect(&at.now, p)) return 2;
+    return PtInRect(&at.cancel, p) ? 3 : 0;
+}
+
+// The hold's fill (the owner's idea), drawing only: a press that counts on the button that fires
+// starts a repaint timer, and the fill shows the time since the press while the pointer is over that
+// button (off it, letting go fires nothing, so no fill). Full, the timer stops; moves still show or
+// hide it. Nothing here fires: hold_fires decides that, on the button-up, as before.
+void Ui::Impl::start_hold() {
+    holding = true;
+    hold_over = true;
+    SetTimer(panel, kTimerHold, kHoldTickMs, nullptr);
+    refresh_hold();
+}
+
+void Ui::Impl::refresh_hold() {
+    if (!holding || panel == nullptr) return;
+    const double done = hold_progress(down_t, GetTickCount(), kHoldMs);
+    if (done >= 1.0) KillTimer(panel, kTimerHold);
+    const double shown = hold_over ? done : 0.0;
+    if (shown != panel_blow.hold) {
+        panel_blow.hold = shown;
+        InvalidateRect(panel, nullptr, FALSE);
+    }
+}
+
+// Release, a capture lost, hide (Cancel, the timeout, Escape, Alt+F4, a click elsewhere, the stop):
+// the timer is killed and the fill is empty at once.
+void Ui::Impl::stop_hold() {
+    holding = false;
+    hold_over = false;
+    if (panel == nullptr) return;
+    KillTimer(panel, kTimerHold);
+    if (panel_blow.hold != 0.0) {
+        panel_blow.hold = 0.0;
+        InvalidateRect(panel, nullptr, FALSE);
+    }
 }
 
 void Ui::Impl::fire_blow(const char* how) {
@@ -852,17 +1026,14 @@ void Ui::Impl::fire_blow(const char* how) {
     if (hooks.blow) hooks.blow(how);
 }
 
-// The hotkey: the first press shows what a second one will do and arms it for two seconds; the
-// second press inside that time fires. With the confirmation turned off, the first press fires.
+// The hotkey only opens the panel at its question; nothing fires from the keyboard, only a
+// hardware click on BLOW NOW (the review of the wiring's fixes, B1 and C). Injected keystrokes pass
+// every key-state test, and a real tap on a crawling machine can be gone before a late UI thread
+// looks; a click's hardware origin travels with its message.
 void Ui::Impl::blow_hotkey() {
-    const ULONGLONG now = GetTickCount64();
-    if (!cfg.blow_confirm || now < armed_until) {
-        fire_blow("the hotkey");
-        return;
-    }
+    if (!cfg.blow_button) return;  // no panel to open
+    if (hooks.log && !(confirming && panel != nullptr && IsWindowVisible(panel))) hooks.log("blow_panel", "the hotkey");
     show_panel(true);
-    armed_until = now + 2000;
-    if (panel != nullptr) SetTimer(panel, kTimerArm, 2000, nullptr);
 }
 
 LRESULT Ui::Impl::panel_message(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -874,11 +1045,16 @@ LRESULT Ui::Impl::panel_message(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             GetClientRect(h, &rc);
             UiState shown = state;
             shown.blow = panel_blow;
+            shown.blow.fires_here = !cfg.blow_confirm;
             if (panel_blow.button)
                 paint_panel(dc, rc, shown, confirming, dpi_of(h));
             else
                 paint_flyout(dc, rc, shown, dpi_of(h));
             EndPaint(h, &ps);
+            if (!drawn) {  // what it shows is on the screen from now: the guard counts from here (B1)
+                drawn = true;
+                drawn_at = GetTickCount();
+            }
             return 0;
         }
         case WM_ERASEBKGND:
@@ -889,33 +1065,83 @@ LRESULT Ui::Impl::panel_message(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KEYDOWN:
             if (wp == VK_ESCAPE) hide_panel();
             return 0;
+        case WM_CLOSE:  // Alt+F4 on the panel hides it; it lives as long as the daemon (the review of the wiring's fixes, D3)
+            hide_panel();
+            return 0;
         case WM_TIMER:
-            if (wp == kTimerArm) hide_panel();  // the hotkey's two seconds are over
+            if (wp == kTimerArm) hide_panel();  // the question's time is over (D1)
+            if (wp == kTimerHold) refresh_hold();  // the fill only: never a fire
+            return 0;
+        case WM_LBUTTONDOWN: {
+            // A press counts only from a pointer's hardware (B2). The panel captures the mouse, so the
+            // press's button-up comes back here wherever it is released (D61). Where the press came
+            // from, and when, are read before anything else runs, as for the button-up.
+            const bool hand = from_hardware();
+            const DWORD pressed = static_cast<DWORD>(GetMessageTime());
+            stop_hold();
+            hw_down = hand;
+            down_t = pressed;
+            down_on = button_at(h, lp);
+            if (!hw_down) return 0;
+            SetCapture(h);
+            // The fill starts for a press on the button that fires that counts as hold_fires will count
+            // it: the button drawn at least the guard before the press. Any other press shows no fill.
+            const bool fires = panel_blow.button && ((confirming && down_on == 2) || (!confirming && down_on == 1 && !cfg.blow_confirm));
+            if (fires && click_counts(drawn, drawn_at, down_t, std::max<DWORD>(600, GetDoubleClickTime()))) start_hold();
+            return 0;
+        }
+        case WM_MOUSEMOVE:
+            if (!holding) break;
+            hold_over = button_at(h, lp) == down_on;  // off the button, letting go fires nothing: no fill
+            refresh_hold();
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (reinterpret_cast<HWND>(lp) != h) {  // the press was taken away: it counts for nothing
+                hw_down = false;
+                stop_hold();
+            }
             return 0;
         case WM_LBUTTONUP: {
+            // D61: the whole session fires only by PRESS AND HOLD: a hardware press on BLOW NOW (with
+            // confirm = false, on EMERGENCY BLOW) made the guard's time after that button was drawn,
+            // held a second, and released on the same button, by the two messages' own times
+            // (hold_fires). Nothing else fires: a click, a double-click, a posted, sent or injected
+            // press, a press released elsewhere. The quiet demo's panel, whose hooks only print, takes
+            // a single posted click, so that tests/ui.ps1 can drive it.
+            const bool pressed = hw_down;
+            const DWORD pressed_at = down_t;
+            const int pressed_on = down_on;
+            // Where this release came from, and when, are read before the capture is let go:
+            // ReleaseCapture sends messages of its own (WM_CAPTURECHANGED), and the input source of a
+            // message is documented only for as long as nothing else is sent (the review of the hold).
+            const bool hand = from_hardware();
+            const DWORD up_t = static_cast<DWORD>(GetMessageTime());
+            hw_down = false;
+            stop_hold();  // the fill empties at once; what fires is decided below, as before
+            if (GetCapture() == h) ReleaseCapture();
+            if (!cfg.quiet_panel && !(pressed && hand)) return 0;
             if (!panel_blow.button) {
                 hide_panel();
                 return 0;
             }
-            RECT rc{};
-            GetClientRect(h, &rc);
-            const PanelRects at = panel_rects(rc, dpi_of(h));
-            const POINT p{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
-            if (!confirming) {
-                if (!PtInRect(&at.blow, p)) return 0;
-                if (cfg.blow_confirm) {
+            const int on = button_at(h, lp);
+            if (!cfg.quiet_panel && on != pressed_on) return 0;  // released on another button, or off the panel
+            const DWORD guard = std::max<DWORD>(600, GetDoubleClickTime());
+            const bool held = cfg.quiet_panel || hold_fires(drawn, drawn_at, pressed_at, up_t, guard, kHoldMs);
+            if (on == 1) {  // EMERGENCY BLOW
+                if (cfg.blow_confirm) {  // a click asks the question; the question then needs the hold
                     confirming = true;
+                    drawn = false;  // the question counts from when it is painted
+                    retitle();
+                    SetTimer(h, kTimerArm, kQuestionMs, nullptr);
                     InvalidateRect(h, nullptr, FALSE);
-                } else {
-                    fire_blow("the panel's button");
+                } else if (held) {
+                    fire_blow("the panel's button, held");
                 }
-            } else if (PtInRect(&at.now, p)) {
-                fire_blow("the panel's button, confirmed");
-            } else if (PtInRect(&at.cancel, p)) {
-                KillTimer(h, kTimerArm);
-                confirming = false;
-                armed_until = 0;
-                InvalidateRect(h, nullptr, FALSE);
+            } else if (on == 2) {  // BLOW NOW
+                if (held) fire_blow("the panel's button, confirmed and held");
+            } else if (on == 3) {  // Cancel hides the panel (D61)
+                hide_panel();
             }
             return 0;
         }
@@ -962,14 +1188,14 @@ LRESULT Ui::Impl::on_message(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     steps.push_back(-1);
                 else if (id == 3)
                     ++toggles;
-                else if (id == 4)
-                    ++blows;
+                else if (id == 4 && (cfg.quiet_panel || blow_registered))
+                    ++blows;  // only while the blow key is ours; it only opens the panel (the review of the wiring's fixes, C)
             };
             take(wp);
             MSG more{};
             while (PeekMessageW(&more, h, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) take(more.wParam);
             if ((!steps.empty() || toggles != 0) && hooks.turn) hooks.turn(steps, toggles, "the hotkey");
-            for (int i = 0; i < blows; ++i) blow_hotkey();  // each press counts: the second one fires
+            if (blows != 0) blow_hotkey();  // opens the panel at its question; nothing fires from the keyboard
             return 0;
         }
         case kMsgState: {
@@ -998,6 +1224,9 @@ LRESULT Ui::Impl::on_message(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (!cfg.flyout && fly != nullptr) ShowWindow(fly, SW_HIDE);
             return 0;
         }
+        case kMsgBlowPanel:  // `headroom blow --fire --yes`: the question, for a human to answer
+            if (cfg.blow_button) show_panel(true);
+            return 0;
         case kMsgTray: {
             const UINT ev = LOWORD(lp);
             if (ev == WM_CONTEXTMENU)
@@ -1113,6 +1342,10 @@ void Ui::update(const UiState& s, bool announce) {
     if (p_->wnd != nullptr) PostMessageW(p_->wnd, kMsgState, 0, 0);
 }
 
+void Ui::show_blow_panel() {
+    if (p_->wnd != nullptr) PostMessageW(p_->wnd, kMsgBlowPanel, 0, 0);
+}
+
 void Ui::stop() {
     if (!p_->worker.joinable()) return;
     if (p_->wnd != nullptr) PostMessageW(p_->wnd, kMsgStop, 0, 0);
@@ -1132,6 +1365,27 @@ std::string Ui::hotkeys() const {
 bool Ui::tray_shown() const { return p_->tray_ok.load(); }
 
 // ------------------------------------------------------------------ headroom ui
+
+bool shell_open(const std::wstring& program, const std::wstring& args, bool hidden) {
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool ok = false;
+    if (IShellDispatch2* shell = desktop_shell()) {
+        const BSTR what = SysAllocString(program.c_str());
+        VARIANT a{}, dir{}, verb{}, show{};
+        if (!args.empty()) {
+            a.vt = VT_BSTR;
+            a.bstrVal = SysAllocString(args.c_str());
+        }
+        show.vt = VT_I4;
+        show.lVal = hidden ? SW_HIDE : SW_SHOWNORMAL;
+        ok = SUCCEEDED(shell->ShellExecute(what, a, dir, verb, show));
+        SysFreeString(what);
+        VariantClear(&a);
+        shell->Release();
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return ok;
+}
 
 int cmd_ui(int argc, char** argv) {
     const std::string a = argc >= 3 ? argv[2] : "";
@@ -1167,7 +1421,7 @@ int cmd_ui(int argc, char** argv) {
         const std::vector<uint32_t> sheet = preview_sheet(w, h);
         const bool ok = write_file(wide(argv[3]), png_bytes(w, h, sheet));
         std::printf("%s %s (%d x %d): the tray icon in each state, four flyouts, and the panel with the EMERGENCY BLOW\n"
-                    "button, before and after its one confirmation (the panel is drawn only: it is not wired in yet)\n",
+                    "button, before and after it asks its question, and the question held (a picture only: nothing is fired)\n",
                     ok ? "wrote" : "could not write", argv[3], w, h);
         return ok ? 0 : 2;
     }
@@ -1311,6 +1565,48 @@ void selftest_ui(Checks& c) {
     check(c, without[in_button] == 0xFF1E1F22u && with[in_button] == 0xFFC42B1Cu && with[in_cancel] == 0xFFC42B1Cu &&
                  asking[in_button] == 0xFFC42B1Cu && asking[in_cancel] == 0xFF46484Eu,
           "ui: the panel draws the red EMERGENCY BLOW button only when the setting shows it, and one confirmation with a Cancel");
+    UiState held = red;
+    held.blow.fires_here = true;
+    const std::vector<uint32_t> fires = render_flyout(held, kPanelW, kPanelH, 1), fires_asking = render_flyout(held, kPanelW, kPanelH, 2);
+    check(c, fires != with && fires[in_button] == with[in_button] && fires_asking == asking,
+          "ui: with confirm = false the EMERGENCY BLOW panel draws its own caption (hold it) with the same button; the question is the same");
+    // D61: press and hold. Drawn at 1000, the guard 600 ms, the hold 1000 ms.
+    check(c, !hold_fires(true, 1000, 1700, 1850, 600, 1000) && !hold_fires(true, 1000, 1700, 1800, 600, 1000) &&
+                 !hold_fires(true, 1000, 1950, 2050, 600, 1000),
+          "ui: a quick click fires nothing, nor either click of a double-click");
+    check(c, !hold_fires(true, 1000, 1300, 2500, 600, 1000) && !hold_fires(true, 1000, 950, 2500, 600, 1000) &&
+                 !hold_fires(false, 1000, 1700, 2800, 600, 1000) && !hold_fires(true, 1000, 1700, 2699, 600, 1000),
+          "ui: a hold started 300 ms after the drawing, a press queued before it, a press on what was not drawn, or held 999 ms: none fires");
+    // The hold's fill (the owner's idea): its progress by signed ticks, and how a held button is drawn.
+    check(c, hold_progress(1000, 900, 1000) == 0.0 && hold_progress(1000, 1000, 1000) == 0.0 && hold_progress(1000, 1500, 1000) == 0.5 &&
+                 hold_progress(1000, 2000, 1000) == 1.0 && hold_progress(1000, 9000, 1000) == 1.0,
+          "ui: the hold's progress is 0 before and at the press, a half at 500 ms, and 1 at and after a second");
+    check(c, hold_progress(0xFFFFFF00u, 0x000000F4u, 1000) == 0.5 && hold_progress(0x00000010u, 0xFFFFFFF0u, 1000) == 0.0 &&
+                 hold_progress(0xFFFFFF00u, 0x00000300u, 1000) == 1.0,
+          "ui: the hold's progress across the tick's wrap: a half 500 ms after a press made before it, 0 before the press, 1 after");
+    {
+        UiState half = red, full = red, almost = red;
+        half.blow.hold = 0.5;
+        full.blow.hold = 1.0;
+        almost.blow.hold = 0.999;
+        const std::vector<uint32_t> at_half = render_flyout(half, kPanelW, kPanelH, 2), at_full = render_flyout(full, kPanelW, kPanelH, 2),
+                                    at_almost = render_flyout(almost, kPanelW, kPanelH, 2);
+        // BLOW NOW spans x 16 to 186 at 96 dpi; its row 88 holds no text at x 30 or x 170.
+        const size_t left = static_cast<size_t>(88) * kPanelW + 30, right = static_cast<size_t>(88) * kPanelW + 170;
+        size_t label = 0;
+        for (int y = 78 + 4; y < 78 + 40; ++y)
+            for (int x = 16 + 4; x < 186 - 4; ++x) {
+                const size_t i = static_cast<size_t>(y) * kPanelW + static_cast<size_t>(x);
+                if (at_full[i] != at_almost[i]) ++label;
+            }
+        check(c, at_half[left] == 0xFF761A11u && at_half[right] == 0xFFC42B1Cu && asking[left] == 0xFFC42B1Cu && at_half[in_cancel] == asking[in_cancel],
+              "ui: held halfway, BLOW NOW is darker red on its left half and its own red on the right; Cancel is unchanged");
+        check(c, at_full[left] == 0xFF761A11u && at_full[right] == 0xFF761A11u && label > 40,
+              "ui: held a second, BLOW NOW is darker red all over and its label changes (LET GO TO BLOW)");
+    }
+    check(c, hold_fires(true, 1000, 1700, 2700, 600, 1000) && hold_fires(true, 1000, 1600, 2600, 600, 1000) &&
+                 hold_fires(true, 0xFFFFFF00u, 0x000001BCu, 0x000005A4u, 600, 1000) && !hold_fires(true, 0xFFFFFF00u, 0xFFFFFFF0u, 0x00000500u, 600, 1000),
+          "ui: a press held a second, made the guard's time after the drawing, fires; across the tick's wrap too");
     const bool reg = RegisterHotKey(nullptr, 0x4844, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN, VK_F24) != FALSE;
     if (reg) UnregisterHotKey(nullptr, 0x4844);
     check(c, reg, "ui: a system-wide hotkey can be registered and released");
@@ -1321,6 +1617,14 @@ void selftest_ui(Checks& c) {
         if (shell != nullptr) shell->Release();
         if (SUCCEEDED(hr)) CoUninitialize();
     }
+    // A click answers the panel only from the guard's time after what it answers was drawn, by the
+    // click's own time; one queued before the drawing never does, across the tick's wrap too.
+    check(c, !click_counts(false, 1000, 5000, 600) && !click_counts(true, 1000, 1599, 600) && click_counts(true, 1000, 1600, 600) &&
+                 click_counts(true, 1000, 9000, 600),
+          "ui: a click answers the panel only once what it answers has been drawn, and the guard's time after that");
+    check(c, !click_counts(true, 1000, 999, 600) && !click_counts(true, 1000, 100, 600) && !click_counts(true, 0xFFFFFF00u, 0x00000100u, 600) &&
+                 click_counts(true, 0xFFFFFF00u, 0x00000300u, 600),
+          "ui: a click made before the panel was drawn (queued while the UI thread was busy) never answers it, across the tick's wrap");
 }
 
 }  // namespace headroom

@@ -353,7 +353,7 @@ Notes:
 
 ### 11.1 Disk space (stage 2)
 
-- **Thresholds per volume.** Warn below 15 GiB free, critical below 5 GiB, both absolute (provisional, D29). v0.1 warned below the larger of 20 GiB and 10%; on the target machine every volume was already well under 10% free, so that would warn from the first tick, for good. [M] (F1) Which volumes are watched is the owner's call; the default is the system volume and any volume that holds a bucket tree's working folder or `TEMP`.
+- **Thresholds per volume.** Warn below 15 GiB free, critical below 5 GiB, both absolute (provisional, D29). v0.1 warned below the larger of 20 GiB and 10%; on the target machine every volume was already well under 10% free, so that would warn from the first tick, for good. [M] (F1) Which volumes are watched is the owner's call; the default is the system volume and any volume that holds a bucket tree's working folder or `TEMP`. As built (D58), the daemon watches the system volume and the volume `TEMP` is on; a tree's working folder elsewhere is not watched yet.
 - **On critical.** Pause bucket trees that are writing, and show a toast naming the top writers. Resume when free space is back above the warning line.
 - **Fenced workspace.** Put agent workspaces and temp directories on a size-capped virtual disk so they can only fill their own allotment. Making it a Dev Drive (minimum 50 GB, VHD or partition) also gets asynchronous Defender scanning. [V] The wrapper can point `TEMP`/`TMP` there for bucket trees, opt-in. The target machine has no Dev Drive, and C: has little more than that 50 GB minimum free. [M] (F2)
 
@@ -367,7 +367,7 @@ Each session believes it has the machine to itself. Three layers fix that:
 
 The wrapper also sets hint variables for bucket trees (usable core count, current level). Tool-specific parallelism variables are configured per rule, not hard-coded. [A]
 
-An agent cannot see a toast. When a wrapped tree was paused or killed, the wrapper says so on stderr as the command returns, and the hint variables name `headroom why`, so the agent learns what happened instead of guessing. (An earlier tool on the target machine killed an agent's compile without a word; the agent retried, then blamed a full disk.) (F16, D21)
+An agent cannot see a toast. When a wrapped tree was paused or killed, the wrapper is to say so on stderr as the command returns (not built as of 0.1.10: `headroom log` and `headroom why` record it, and the wrapper says nothing yet), and the hint variables name `headroom why`, so the agent learns what happened instead of guessing. (An earlier tool on the target machine killed an agent's compile without a word; the agent retried, then blamed a full disk.) (F16, D21)
 
 Other tools on the target machine already lower the priority of their own builds and tests (F18). Headroom coexists by only ever lowering, and by restoring only what it set itself (§6.5).
 
@@ -378,11 +378,11 @@ Everything above is the governor keeping the machine usable by itself. This is t
 - **What goes** is decided structurally, as in §5.0: processes of this user, in this session, that can be opened. Headroom itself and the desktop (the shell, the input stack, the hosts of per-user services, console hosts) always survive. `headroom blow --list` shows the plan and ends nothing. [M] On the target machine, with the exemption list as it starts out: 167 of the session's 311 processes, holding 13.2 GiB.
 - **The exemption list** (`[blow] keep`) is the owner's: programs by image name or by path pattern, the Claude desktop app and its sessions to begin with, and it may be emptied. It names programs, not trees: what a kept program started is ended unless it is listed too.
 - **WSL** is a step of its own, because its machine runs in another session. `vmmemWSL` refuses termination even to an elevated process; the WSL service does not; `wsl --shutdown` is the supported way. [M] (F37) Whether that can hang, and what to do then, is a [T].
-- **How it fires.** Every target is suspended, so the pressure stops at once and nothing starts a replacement; then ended; then the table is read again until none is left. Launched trees end whole, through their jobs. One confirmation and no more, drawn by headroom's own UI rather than a system dialog, so that it appears on a struggling machine: the button EMERGENCY BLOW turns into BLOW NOW and Cancel in the same place, and for the hotkey, which the owner binds, the second press confirms (D53). With the journal unwritable the suspend step is skipped and the rest still happens. [M] Fired inside a scope on a stand-in tree of 215 processes that kept starting children, it ended all of them in 131 ms and one pass, and touched nothing else (F39). A process Windows marks critical is never ended, nor one whose program cannot be read (D54).
-- **Who may fire it.** The owner's hands: the tray and a hotkey. Never the ladder (invariant 7) and never a process in the bucket or under a harness session.
+- **How it fires.** Every target is suspended, so the pressure stops at once and nothing starts a replacement; then ended; then the table is read again until none is left. Launched trees are to end whole, through their jobs (not built as of 0.1.10: their processes are ended one by one, like any other). One confirmation and no more, drawn by headroom's own UI rather than a system dialog, so that it appears on a struggling machine: the button EMERGENCY BLOW turns into BLOW NOW and Cancel in the same place, and BLOW NOW fires only when a real hand on a pointing device presses it, holds it for a second and lets go on it (D61). The hotkey, which the owner binds, and `headroom blow --fire --yes` only open that question; a click, a double-click, and posted, sent or injected input never fire it. (The first designs confirmed by a second press of the hotkey, then by a click; six reviews found ways for scripts and stray clicks to slip through, and a second's hold closed them, D61.) With the journal unwritable the suspend step is skipped and the rest still happens. [M] Fired inside a scope on a stand-in tree of 215 processes that kept starting children, it ended all of them in 131 ms and one pass, and touched nothing else (F39). A process Windows marks critical is never ended, nor one whose program cannot be read (D54).
+- **Who may fire it.** The owner's hand on the tray panel: a press and hold on BLOW NOW. The tray, the hotkey and the command line open the question; only the hold answers it. Never the ladder (invariant 7), never a test's daemon (one off the default pipe), never a process in the bucket or under a harness session, and not twice within 10 s (D61). [M] As built in 0.1.10, every way but the hold is refused in `tests/blow.ps1`; the hold itself cannot be scripted, and was checked by reading (the review of the hold).
 - **Two smaller controls come with it**, so that it is rarely needed: end one tree, picked from a list by memory and CPU; and shut down WSL alone.
 - **Afterwards** nothing is started, unless the owner lists it: `[blow] restart`, opened through the desktop shell with the user's ordinary token, never by the elevated daemon (invariant 5).
-- **Nothing about it is hard-coded that the owner might want otherwise**, except the desktop itself: what survives, what comes back, the key, the button and the confirmation are settings (D53).
+- **Nothing about it is hard-coded that the owner might want otherwise**, except the desktop itself and the second's hold: what survives, what comes back, the key, the button and the confirmation are settings (D53). The hold is not, because it is what makes the press a person's (D61).
 - It is not a reboot. A leak in a driver or in a service of session 0 stays.
 
 ---
@@ -431,7 +431,7 @@ Load generators needed for testing: a CPU burner with a thread-count argument, a
 2. Ask for admission (stage 3). Wait if gated, unless `--no-wait`.
 3. Create the child suspended, at the caller's own integrity level and never higher, inheriting the console and standard handles, with hint variables added to its environment. On the target machine the caller is already elevated (UAC is off). [M] The command line after `--` is passed to `CreateProcessW` exactly as received, never rebuilt from parsed arguments: the callers are Git Bash and PowerShell, each with its own quoting.
 4. Send the child's PID to the daemon. The daemon checks that the caller is the child's parent, creates the tree's job, applies limits, assigns the process, and replies. (Creating suspended and assigning works; so does creating the child directly in the job with `PROC_THREAD_ATTRIBUTE_JOB_LIST`, given a handle to the job. [M]) The parent check alone is not enough: the daemon also requires every thread of the child to be still suspended, the child to be seconds old, and the child not to be headroom itself. A first version without those adopted the daemon itself when the daemon's own parent asked. [M] (D34) The child's age is read with the precise clock: the coarse one can read earlier than a fresh creation time, and an unsigned age wrapped and refused 7 to 10 handshakes in 40. [M] (F27) Every refusal is logged with its reason, so a command that ran on its own can say why.
-5. Resume the child, wait for it, return its exit code. Ctrl+C goes to the child. If the tree was paused or killed while it ran, say so on stderr before returning (D21).
+5. Resume the child, wait for it, return its exit code. Ctrl+C goes to the child. If the tree was paused or killed while it ran, say so on stderr before returning (D21; not built as of 0.1.10).
 
 ### 13.3 The tick (default 500 ms)
 
@@ -742,8 +742,9 @@ headroom tag [<pid|image|path> heavy|protect|neutral [--remember]]
 headroom config [--path | --defaults | --init | --check [FILE]]
 headroom ui --check-hotkeys | --preview FILE.png
 headroom blow --list [--all] [--json]     what the emergency blow would end; ends nothing
-headroom blow --fire --only-under PID[,PID...] [--max N]     end those trees and nothing else (the whole session: after stage 2)
-headroom observe [--seconds N] [--json]   what headroom would do; changes nothing
+headroom blow --fire --only-under PID[,PID...] [--max N] [--daemon]     end those trees and nothing else
+headroom blow --fire --yes     open the emergency blow's question on the tray panel; only a press and hold on BLOW NOW fires it (D61)
+headroom observe [--seconds N] [--json]   what headroom would do, with the built-in settings (it does not read the config); changes nothing
 headroom why <pid|image>
 headroom log [--follow]
 headroom mcp                             stdio server for agents (stage 3)
@@ -832,4 +833,5 @@ Stage 1 is built to this spec as headroom 0.1.0, and every item of its acceptanc
 | App. A | The config is a TOML subset the user owns; `headroom config --defaults` is the reference | D44 |
 | App. B | The CLI as built | |
 | §11.3 | New: the emergency blow, the owner's last resort, scheduled after stage 2; its plan and preview are built (0.1.2), and its engine, which this build fires only inside a scope (0.1.5) | D52, D54; F37, F39 |
+| §11.3 | The blow fired by the daemon (0.1.10): a whole session only by a press and hold on the tray panel's BLOW NOW; the hotkey and `blow --fire --yes` open the question; the engine holds one handle per target (0.1.9) | D60, D61 |
 | §13.1, §13.4 | From a review of the code (0.1.1): nothing is taken on while stopping; no journal entry, no restriction; one daemon per state folder and one restorer at a time; a suspended process that will not resume is never forgotten | D50, D51 |

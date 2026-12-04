@@ -20,7 +20,8 @@
 // Ctrl+C and Ctrl+Break reach the command through the console; the wrapper outlives them and
 // returns the command's exit code. It acts only on the process it starts.
 //
-// --name, --vram and --no-wait are accepted for the daemon (stage 3 admission) and ignored here.
+// --name and --vram are accepted for the daemon (stage 3 admission) and ignored here. --no-wait is
+// for the gate (spec 9, level 1): at a shut gate the command is not started, and the exit code is 75.
 #include "run.h"
 
 #include <bit>
@@ -81,8 +82,52 @@ void make_inheritable(HANDLE h) {
     if (h != nullptr && h != INVALID_HANDLE_VALUE) SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
 }
 
+constexpr int kGateShut = 75;  // --no-wait at a shut gate: "try again later" (sysexits' EX_TEMPFAIL)
+
+// How long the wrapper waits at a shut gate, as a decision of its own with no pipe in it, so that
+// the selftest can walk it through any sequence of answers.
+//   - One poll without an answer does not end the wait (finding 5 of the review of stage 2): the
+//     daemon holds its lock while it trims and suspends, which is when memory is shortest and the
+//     gate matters most. Five polls in a row without an answer, and the daemon is taken for gone:
+//     the command starts (fail open, invariant 6).
+//   - The time waited is bounded by `limit_s` on every path. The first version skipped that test
+//     where it gave up on a silent daemon, and never took its patience back: with a daemon that
+//     answered the launch ("wait") but was too slow for the polls, the wrapper started and ended
+//     a command every second or two for ever (problem 2 of the review of stage 2's fixes).
+struct GateWait {
+    long long limit_s = 600;
+    int silent = 0;        // polls in a row without an answer
+    bool overdue = false;  // waited the limit out: the next launch is handed over as overdue, and adopted
+    enum class Next { AskAgain, Start };
+
+    // A poll of the gate came back. `shut` counts only if it was answered.
+    Next polled(bool answered, bool shut, double waited_s) {
+        if (answered) {
+            silent = 0;
+            if (!shut) return Next::Start;  // the gate is open, or the daemon is leaving
+        } else if (++silent >= 5) {
+            return Next::Start;  // taken for gone
+        }
+        if (waited_s >= static_cast<double>(limit_s)) {
+            overdue = true;
+            return Next::Start;
+        }
+        return Next::AskAgain;
+    }
+
+    // The daemon answered the launch itself with "wait": the gate shut between the question and
+    // the launch, and the command was ended. It answered, so it is there: the polls get their
+    // patience back. And the time already waited counts.
+    void sent_back(double waited_s) {
+        silent = 0;
+        if (waited_s >= static_cast<double>(limit_s)) overdue = true;
+    }
+};
+
 const char* kUsage =
     "usage: headroom run [--quiet] [--name N] [--vram SIZE] [--no-wait] -- <command> [args...]\n"
+    "  While memory is short the daemon's gate is shut: the command waits before it starts, for at\n"
+    "  most [ram] gate_wait_s, then starts anyway. --no-wait fails at once instead, with exit code 75.\n"
     "  Runs the command demoted: Below Normal CPU, low I/O and low memory priority, inherited by\n"
     "  everything it starts. Returns the command's exit code; 127 not found, 126 could not start.\n";
 
@@ -141,6 +186,7 @@ size_t run_tail_offset(const std::wstring& cl) {
 
 int cmd_run(int argc, char** argv) {
     bool quiet = false;
+    bool no_wait = false;
     bool separator = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -153,7 +199,7 @@ int cmd_run(int argc, char** argv) {
         } else if ((a == "--name" || a == "--vram") && i + 1 < argc) {
             ++i;  // for the daemon's admission control (stage 3); nothing to do without it
         } else if (a == "--no-wait") {
-            // likewise
+            no_wait = true;  // at a shut gate: fail at once instead of waiting (spec 9, level 1)
         } else {
             std::fprintf(stderr, "headroom run: unknown option '%s'\n%s", argv[i], kUsage);
             return 1;
@@ -218,49 +264,128 @@ int cmd_run(int argc, char** argv) {
     si.hStdOutput = out;
     si.hStdError = err;
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
-                        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | cls, env.data(), nullptr, &si, &pi)) {
-        const DWORD e = GetLastError();
-        const bool missing = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
-        std::fprintf(stderr, "headroom run: %s (error %lu): %s\n", missing ? "command not found" : "could not start the command",
-                     e, utf8(command).c_str());
-        return missing ? 127 : 126;
-    }
-
-    // Before its first instruction: I/O and memory priority (the class came with creation).
-    const long io_status = nt::set_io_priority(pi.hProcess, io);
-    MEMORY_PRIORITY_INFORMATION m{};
-    m.MemoryPriority = mem;
-    const BOOL mem_ok = SetProcessInformation(pi.hProcess, ProcessMemoryPriority, &m, sizeof(m));
-    ULONG io_now = 99;
-    nt::io_priority(pi.hProcess, io_now);
-    const DWORD cls_now = GetPriorityClass(pi.hProcess);
-    const ULONG mem_now = memory_priority(pi.hProcess);
-    const bool took = cls_now == cls && io_now == io && mem_now == mem;
-
-    // With a daemon: hand the still-suspended command over, so its tree job and fence are in place
-    // before its first instruction (§13.2 steps 4 and 5).
-    bool adopted = false;
+    long io_status = 0;
+    BOOL mem_ok = FALSE;
+    ULONG io_now = 99, mem_now = 0;
+    DWORD cls_now = 0;
+    bool took = false, adopted = false;
     std::string refusal;
-    if (daemon) {
-        FILETIME c{}, e{}, k{}, u{};
-        GetProcessTimes(pi.hProcess, &c, &e, &k, &u);
-        std::string reply;
-        Flat r;
-        const Call call = pipe_call(Line()
-                                        .s("op", "run")
-                                        .u("pid", pi.dwProcessId)
-                                        .u("created", ft64(c))
-                                        .u("orig_class", own_class)
-                                        .u("orig_io", own_io)
-                                        .u("orig_mem", own_mem != 0 ? own_mem : MEMORY_PRIORITY_NORMAL)
-                                        .u("set_class", cls)
-                                        .u("set_io", io)
-                                        .u("set_mem", mem)
-                                        .str(),
-                                    reply, 2000);
-        adopted = call == Call::Ok && Flat::parse(reply, r) && r.boolean("ok");
-        if (!adopted) refusal = call == Call::Ok ? r.str("error") : std::string("no answer");
+
+    // The gate (spec 9, level 1; §13.2 step 2). While memory is short the daemon admits no new heavy
+    // work: the command waits here, before it exists, with one line saying why, for at most the
+    // config's [ram] gate_wait_s; then it starts anyway, demoted, and says so. --no-wait fails at
+    // once instead. A daemon that stops answering ends the wait: with no daemon nothing ever waits
+    // (invariant 6).
+    bool ask_gate = daemon && ping.boolean("gate");
+    bool gate_said = false, gate_first = true;
+    double waited_s = 0;
+    const ULONGLONG gate_t0 = GetTickCount64();
+    // The wait ends when the gate opens, when the daemon is gone (no pipe, or five polls in a row
+    // without an answer), or when the limit has been waited out (GateWait, above).
+    GateWait wait;
+    wait.limit_s = ping.has("gate_wait_s") ? ping.i64("gate_wait_s") : 600;
+    std::string why = "memory is short";
+    const auto say_overdue = [&] {
+        std::fprintf(stderr, "headroom: waited %.0f s and %s; the command starts anyway, demoted\n", waited_s, why.c_str());
+    };
+    for (;;) {
+        while (ask_gate && !wait.overdue) {
+            std::string reply;
+            Flat g;
+            const Call call = pipe_call(Line().s("op", "gate").b("first", gate_first).str(), reply, 1000);
+            if (call == Call::NoServer) break;
+            const bool answered = call == Call::Ok && Flat::parse(reply, g);
+            const bool shut = answered && g.boolean("ok") && g.boolean("gate");
+            if (shut) {
+                gate_first = false;
+                why = g.str("why");
+                if (g.has("wait_s")) wait.limit_s = g.i64("wait_s");
+                if (no_wait) {
+                    std::fprintf(stderr, "headroom run: not started: %s; --no-wait was given\n", why.c_str());
+                    return kGateShut;
+                }
+            }
+            waited_s = static_cast<double>(GetTickCount64() - gate_t0) / 1000.0;
+            const GateWait::Next next = wait.polled(answered, shut, waited_s);
+            if (wait.overdue) say_overdue();
+            if (next == GateWait::Next::Start) break;
+            if (answered && !gate_said) {
+                std::fprintf(stderr, "headroom: %s; this command waits up to %lld s before it starts (--no-wait fails instead)\n",
+                             why.c_str(), wait.limit_s);
+                gate_said = true;
+            }
+            Sleep(1000);
+        }
+        if (gate_said) waited_s = static_cast<double>(GetTickCount64() - gate_t0) / 1000.0;
+
+        pi = PROCESS_INFORMATION{};
+        if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
+                            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | cls, env.data(), nullptr, &si, &pi)) {
+            const DWORD e = GetLastError();
+            const bool missing = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+            std::fprintf(stderr, "headroom run: %s (error %lu): %s\n", missing ? "command not found" : "could not start the command",
+                         e, utf8(command).c_str());
+            return missing ? 127 : 126;
+        }
+
+        // Before its first instruction: I/O and memory priority (the class came with creation).
+        io_status = nt::set_io_priority(pi.hProcess, io);
+        MEMORY_PRIORITY_INFORMATION m{};
+        m.MemoryPriority = mem;
+        mem_ok = SetProcessInformation(pi.hProcess, ProcessMemoryPriority, &m, sizeof(m));
+        io_now = 99;
+        nt::io_priority(pi.hProcess, io_now);
+        cls_now = GetPriorityClass(pi.hProcess);
+        mem_now = memory_priority(pi.hProcess);
+        took = cls_now == cls && io_now == io && mem_now == mem;
+
+        // With a daemon: hand the still-suspended command over, so its tree job and fence are in
+        // place before its first instruction (§13.2 steps 4 and 5).
+        adopted = false;
+        refusal.clear();
+        bool wait_again = false;
+        if (daemon) {
+            FILETIME c{}, e{}, k{}, u{};
+            GetProcessTimes(pi.hProcess, &c, &e, &k, &u);
+            std::string reply;
+            Flat r;
+            const Call call = pipe_call(Line()
+                                            .s("op", "run")
+                                            .u("pid", pi.dwProcessId)
+                                            .u("created", ft64(c))
+                                            .u("orig_class", own_class)
+                                            .u("orig_io", own_io)
+                                            .u("orig_mem", own_mem != 0 ? own_mem : MEMORY_PRIORITY_NORMAL)
+                                            .u("set_class", cls)
+                                            .u("set_io", io)
+                                            .u("set_mem", mem)
+                                            .b("overdue", wait.overdue)
+                                            .i("waited_s", static_cast<long long>(waited_s))
+                                            .str(),
+                                        reply, 2000);
+            const bool answered = call == Call::Ok && Flat::parse(reply, r);
+            adopted = answered && r.boolean("ok");
+            wait_again = answered && !adopted && r.boolean("wait");
+            if (!adopted) refusal = call == Call::Ok ? r.str("error") : std::string("no answer");
+        }
+        if (!wait_again) break;
+        // The gate shut between the question and the launch. The command has not run an
+        // instruction: it is ended, and the wait starts over with a new one.
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 2000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (no_wait) {
+            std::fprintf(stderr, "headroom run: not started: %s; --no-wait was given\n", refusal.c_str());
+            return kGateShut;
+        }
+        // The daemon answered, so the polls start over with their patience; and the wait so far
+        // counts: past the limit the next command is handed over as overdue, which the daemon adopts.
+        waited_s = static_cast<double>(GetTickCount64() - gate_t0) / 1000.0;
+        const bool was_overdue = wait.overdue;
+        wait.sent_back(waited_s);
+        if (wait.overdue && !was_overdue) say_overdue();
+        ask_gate = true;
     }
 
     SetConsoleCtrlHandler(keep_waiting, TRUE);
@@ -301,6 +426,39 @@ void selftest_run(Checks& c) {
     check(c, tail(L"headroom.exe run --") == L"", "run: nothing after -- is an empty command");
     check(c, tail(L"headroom.exe run no separator") == L"<none>", "run: no -- at all is found as none");
     check(c, tail(L"headroom.exe run x\\\"--\\\" -- y") == L"y", "run: escaped quotes do not hide or fake a separator");
+
+    // The wait at the gate, walked through answers with no pipe.
+    using Next = GateWait::Next;
+    GateWait w;
+    w.limit_s = 30;
+    bool patient = true;
+    for (int i = 0; i < 4; ++i) patient = patient && w.polled(false, false, 1.0 + i) == Next::AskAgain;
+    check(c, patient && w.polled(true, true, 6.0) == Next::AskAgain && w.silent == 0 && w.polled(true, false, 7.0) == Next::Start &&
+                 !w.overdue,
+          "run: at the gate, four polls without an answer do not end the wait; an answered one restores the patience; an open gate starts it");
+    GateWait slow;  // a daemon that answers the launch ("wait") and never a poll in time
+    slow.limit_s = 30;
+    int launches = 0;
+    double t = 0;
+    for (int cycle = 0; cycle < 50 && !slow.overdue; ++cycle) {
+        Next next = Next::AskAgain;
+        for (int polls = 0; next == Next::AskAgain && polls < 100; ++polls) {
+            t += 2.0;  // a poll's timeout and the pause after it
+            next = slow.polled(false, false, t);
+        }
+        if (slow.overdue) break;  // the next launch goes over as overdue, which the daemon adopts
+        ++launches;               // the command is created, the daemon says "wait", it is ended
+        t += 1.0;
+        slow.sent_back(t);
+    }
+    check(c, slow.overdue && launches >= 1 && launches <= 3 && t <= 45.0,
+          "run: with a daemon too slow for the polls that still answers the launch, the wait is bounded: a few commands "
+          "started and ended at most, then overdue (it used to go on for ever, one every second or two)");
+    GateWait gone;
+    bool waited = true;
+    for (int i = 0; i < 4; ++i) waited = waited && gone.polled(false, false, i) == Next::AskAgain;
+    check(c, waited && gone.polled(false, false, 5.0) == Next::Start && !gone.overdue,
+          "run: five polls in a row without an answer and the daemon is taken for gone: the command starts (invariant 6)");
 }
 
 }  // namespace headroom

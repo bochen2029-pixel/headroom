@@ -17,6 +17,7 @@ std::wstring pipe_name();  // HEADROOM_PIPE, or \\.\pipe\headroom
 // Is this the pipe a user's daemon serves? Test knobs are read only when it is not, and the tray
 // and hotkeys belong to the daemon on it. Pipe names ignore case, so the comparison does too.
 bool on_default_pipe();
+bool is_default_pipe_name(const std::wstring& name);  // the same question of a given name, for the selftest
 
 struct Priorities {
     DWORD cls = NORMAL_PRIORITY_CLASS;
@@ -37,6 +38,12 @@ struct TreeRecord {
     Priorities orig;   // what the root had before headroom (its caller's)
     Priorities set;    // what headroom set
     uint64_t guard_handle = 0;  // the job's handle value inside the guard, which the daemon duplicated there (D19)
+    // The memory squeeze (spec 9, level 2): the memory priority headroom lowered the tree's
+    // members to while memory is short, below `set.mem`; 0 when the tree is not squeezed. It is its
+    // own field, and not a change of `set.mem`, so that a restore that compares first (D22) still
+    // knows both values headroom may have left on a process, whenever the daemon dies: marked in
+    // the journal before any process is squeezed, cleared after every process is back.
+    ULONG squeeze_mem = 0;
 };
 
 // A process headroom demoted without having started it (stage 1b, D24): what it had and what
@@ -45,7 +52,14 @@ struct ProcRecord {
     Key key;
     Priorities orig, set;
     uint64_t orig_mask = 0, set_mask = 0;
+    ULONG squeeze_mem = 0;  // as TreeRecord::squeeze_mem
 };
+
+// Is `mem` a memory priority headroom left on a process, by the record's two values, and one that
+// differs from the original? Then, and only then, a restore puts the original back (D22).
+inline bool mem_is_headrooms(ULONG mem, const Priorities& orig, const Priorities& set, ULONG squeeze_mem) {
+    return mem != orig.mem && (mem == set.mem || (squeeze_mem != 0 && mem == squeeze_mem));
+}
 
 // A process headroom suspended (D20): at most once each, listed here before the call that suspends
 // it, resumed exactly once. `group` is the tree it was suspended with.

@@ -1,0 +1,106 @@
+# headroom.toml - the config for headroom, the foreground-first resource governor.
+#
+# Everything here is optional: a missing key keeps the value shown. The daemon reads this file
+# when it starts and again whenever it changes. A file it cannot parse is refused as a whole,
+# with the line number in `headroom log`, and the daemon keeps the settings it had.
+# `headroom config` prints the settings in force; `headroom config --check` validates this file.
+
+[general]
+enabled   = true         # the governor on or off at first start; `headroom toggle` changes it after that
+act       = false        # also demote what headroom did not start: harness tool trees and heavy
+                         # background work (D42). The same as starting the daemon with --act.
+tick_ms   = 500
+snapshot_ms = 1000       # the full process snapshot (D25)
+level     = 2            # physical cores kept for you, at first start; the knob changes it after that
+max_level = 4
+reserve   = "first"      # which cores are kept away from the bucket: "first" or "last" (D38)
+bucket_may_control = false   # may a process inside the bucket turn the knob or the governor off (D45)
+
+[hotkeys]                # "none" leaves one unbound. The keyboard's software maps the knob onto these.
+up     = "Ctrl+Alt+VolumeUp"
+down   = "Ctrl+Alt+VolumeDown"
+toggle = "Ctrl+Alt+VolumeMute"
+blow   = "none"          # the emergency blow. Bind it yourself, for example "Ctrl+Alt+Shift+Backspace":
+                         # modifiers (Ctrl, Alt, Shift, Win) and one key (a letter, a digit, F1 to F24,
+                         # Backspace, Delete, Escape, Tab, Enter, Space, Pause, Insert, Home, End, the arrows).
+
+[ui]
+tray      = true
+flyout    = true
+flyout_ms = 1500
+
+[protect]
+foreground_grace_s = 3
+audio_grace_s      = 5
+games       = []         # images that are never demoted
+# Processes of other users and other sessions are never touched in any case (D16): System, csrss,
+# lsass, services, dwm, audiodg, MsMpEng, vmmem* and the rest need no entry. This list is for what
+# runs as you, in your session.
+never_touch = [
+  "explorer.exe", "sihost.exe", "ctfmon.exe", "ShellHost.exe", "ShellExperienceHost.exe",
+  "StartMenuExperienceHost.exe", "SearchHost.exe", "TextInputHost.exe", "RuntimeBroker.exe",
+  "ApplicationFrameHost.exe", "svchost.exe", "dllhost.exe", "taskhostw.exe",
+  "backgroundTaskHost.exe", "SecurityHealthHost.exe", "WindowsTerminal.exe", "Taskmgr.exe",
+  "OpenConsole.exe", "conhost.exe",   # except as a member of a tree job (D27)
+  "headroom.exe",
+]
+
+[bucket]                 # set per process and only ever lowered (D23)
+priority        = "below_normal"   # or "idle"
+io_priority     = "low"            # "very_low", "low", "normal"
+memory_priority = "low"            # "very_low", "low", "medium", "below_normal", "normal"
+
+[behavior]               # the catch-all: a tree nobody named that works hard while the machine is busy
+enter_cores    = 2.0     # core-equivalents, averaged over enter_seconds
+enter_seconds  = 3
+system_cpu_min = 0.70
+exit_cores     = 0.5
+exit_seconds   = 15
+
+[away]
+idle_seconds = 180       # no input for this long, and no audio: the fence drops to level 0
+
+[blow]                   # the emergency blow: everything in your session ended at once (D52).
+                         # `headroom blow --list` shows what would go; it ends nothing.
+keep = [                 # your exemption list: programs that survive it. Empty it to keep nothing.
+  '*\WindowsApps\Claude_*\app\Claude.exe',   # the Claude desktop app ...
+  '*\claude-code\*\claude.exe',              # ... and its sessions; what they started is ended either way
+]                        # The desktop itself and headroom always survive: that list is not yours to clear.
+restart = []             # what is opened again afterwards, as a double-click would: programs or shortcuts,
+                         # by full path. Empty: nothing, you get a bare desktop.
+wsl     = true           # WSL is shut down with it
+button  = true           # show the EMERGENCY BLOW button in the tray's panel and menu
+confirm = true           # ask once before it fires
+
+# Rules. Any [[rule]] in this file replaces the built-in ones, which are the three below.
+# match takes image, path, ancestor_path or command_line, each a name or a pattern with * and ?,
+# or a list of them. class is "heavy" (into the bucket) or "protect" (never demoted; image or path).
+
+[[rule]]                 # long-lived build drivers
+name  = "build driver"
+match = { image = ["msbuild.exe", "ninja.exe", "cargo.exe", "make.exe"] }
+class = "heavy"
+
+[[rule]]
+name  = "encoder"
+match = { image = "ffmpeg.exe" }
+class = "heavy"
+
+[[rule]]                 # everything a coding-harness session launches (D40)
+name  = "claude code session"
+match = { ancestor_path = '*\claude-code\*\claude.exe' }   # a path pattern, never a bare name (D18)
+class = "heavy"
+
+[ram]                    # stage 2
+margin          = "max(4GiB, 12.5%)"
+commit_headroom = "10%"
+allow_kill      = false
+gate_wait_s     = 600    # while memory is short a `headroom run` waits this long, then starts anyway; 0: it never waits
+
+[vram]                   # stage 3
+margin = "1.5GiB"
+
+[disk]                   # stage 2
+warn_free     = "15GiB"  # absolute: every volume on the first machine was under 7% free (D29)
+critical_free = "5GiB"
+volumes       = []       # empty: the system volume and the volume TEMP is on (D58)

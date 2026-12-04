@@ -1,5 +1,6 @@
 # build outputs
 /build/
+docs/guide/build/
 *.obj
 *.res
 *.exe

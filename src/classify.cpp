@@ -48,7 +48,7 @@ Config default_config() {
         L"ApplicationFrameHost.exe", L"svchost.exe", L"dllhost.exe",
         L"taskhostw.exe",       L"backgroundTaskHost.exe", L"SecurityHealthHost.exe",
         L"WindowsTerminal.exe", L"Taskmgr.exe",      L"OpenConsole.exe",
-        L"conhost.exe",         L"headroom.exe",     L"vramtop.exe",
+        L"conhost.exe",         L"headroom.exe",
     };
     c.rules = {
         {"build driver", Rule::Kind::Image, L"msbuild.exe"},

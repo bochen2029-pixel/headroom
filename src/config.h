@@ -76,6 +76,7 @@ struct Settings {
     std::string ram_margin = "max(4GiB, 12.5%)";
     std::string ram_commit_headroom = "10%";
     bool ram_allow_kill = false;
+    int ram_gate_wait_s = 600;  // a `headroom run` waits this long at a shut gate, then starts anyway; 0: the gate holds nothing
     std::string vram_margin = "1.5GiB";
     std::string disk_warn_free = "15GiB";
     std::string disk_critical_free = "5GiB";

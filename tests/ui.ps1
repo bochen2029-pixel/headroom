@@ -22,6 +22,13 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()).TrimEnd('\') ("headroom-ui-" + $
 New-Item -ItemType Directory -Force $scratch | Out-Null
 $env:HEADROOM_STATE = Join-Path $scratch 'state'
 $env:HEADROOM_PIPE = '\\.\pipe\headroom-ui-' + $PID
+# Roomy, scripted readings of memory and free space (F41): this test is not about the ladder, and on
+# a machine short of memory the test daemon's own ladder would hold the test's commands at its gate.
+New-Item -ItemType Directory -Force $scratch | Out-Null
+$env:HEADROOM_TEST_MEMORY = Join-Path $scratch 'memory-roomy.txt'
+Set-Content -Path $env:HEADROOM_TEST_MEMORY -Value ('{0} {1} {2} {3}' -f 48GB, 30GB, 96GB, 64GB)
+$env:HEADROOM_TEST_DISK = Join-Path $scratch 'disk-roomy.txt'
+Set-Content -Path $env:HEADROOM_TEST_DISK -Value ('T:\ {0} {1}' -f 500GB, 1000GB)
 $env:HEADROOM_CONFIG = Join-Path $scratch 'headroom.toml'
 $shotDir = Split-Path $Log
 function Say([string]$s) { Add-Content -Path $Log -Value $s; Write-Output $s }
@@ -163,23 +170,33 @@ try {
     $shotB = if ($asked) { Shot $panel 'ui-panel-confirm.png' }
     Expect $asked "a click on EMERGENCY BLOW asks once, and ends nothing yet$(if ($shotB) { ' (captured: ui-panel-confirm.png)' })"
     Click 0.75
-    Expect ([HrWin]::IsWindowVisible($panel) -and (Hooks).Count -eq 0) 'Cancel takes the question back'
+    $cancelled = WaitFor { -not [HrWin]::IsWindowVisible($panel) } 2
+    Expect ($cancelled -and (Hooks).Count -eq 0) 'Cancel hides the panel, and ends nothing (D61)'
+    [HrWin]::Post($demoMain, 0x8001, 0, 0x0400)   # opened again from the tray icon
+    WaitFor { [HrWin]::IsWindowVisible($panel) } 2 | Out-Null
+    Start-Sleep -Milliseconds 250
     Click 0.5
     Click 0.25
     $fired = WaitFor { (Hooks).Count -eq 1 } 2
     Say "  the demo printed: $((Hooks) -join ' | ')"
     # @( ): a function that returns one line returns a string, and [0] of a string is its first letter.
     Expect ($fired -and @(Hooks)[0] -like '*confirmed*' -and -not [HrWin]::IsWindowVisible($panel)) 'a click on BLOW NOW fires it, once, and the panel closes'
+    # The blow hotkey only opens the panel at its question; nothing fires from the keyboard
+    # (the review of the wiring's fixes, C). The question closes by itself after 15 s (D1).
     [HrWin]::PostHotkeys($demoMain, [int[]]@(4))
     Start-Sleep -Milliseconds 300
-    $armed = [HrWin]::IsWindowVisible($panel) -and (Hooks).Count -eq 1
-    $lapsed = WaitFor { -not [HrWin]::IsWindowVisible($panel) } 4
-    Expect ($armed -and $lapsed -and (Hooks).Count -eq 1) 'one press of the blow hotkey shows the question and fires nothing; two seconds later it has lapsed'
+    $asked2 = [HrWin]::IsWindowVisible($panel) -and (Hooks).Count -eq 1
     [HrWin]::PostHotkeys($demoMain, [int[]]@(4))
     Start-Sleep -Milliseconds 300
+    Expect ($asked2 -and [HrWin]::IsWindowVisible($panel) -and (Hooks).Count -eq 1) 'the blow hotkey only opens the panel at its question: one press, or two, fire nothing'
+    $lapsed = WaitFor { -not [HrWin]::IsWindowVisible($panel) } 17
+    Expect ($lapsed -and (Hooks).Count -eq 1) 'the question closes by itself after 15 s, and nothing fired'
     [HrWin]::PostHotkeys($demoMain, [int[]]@(4))
+    WaitFor { [HrWin]::IsWindowVisible($panel) } 2 | Out-Null
+    Start-Sleep -Milliseconds 300
+    Click 0.25
     $twice = WaitFor { (Hooks).Count -eq 2 } 2
-    Expect ($twice -and @(Hooks)[1] -like '*the hotkey*') 'a second press inside two seconds fires it'
+    Expect ($twice -and @(Hooks)[1] -like '*confirmed*') 'opened by the hotkey, the question is answered only by a click on BLOW NOW'
     Expect ($demo.WaitForExit(5000) -and $demo.ExitCode -eq 0) 'the demo ends by itself and cleanly'
 
     Say "== without a daemon: the preview and the hotkey check"

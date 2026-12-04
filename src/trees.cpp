@@ -53,7 +53,7 @@ bool restore(HANDLE h, const TreeRecord& r) {
     ULONG io = 0;
     if (nt::io_priority(h, io) && io == r.set.io && r.set.io != r.orig.io)
         any = nt::set_io_priority(h, r.orig.io) == 0 || any;
-    if (memory_priority(h) == r.set.mem && r.set.mem != r.orig.mem) {
+    if (mem_is_headrooms(memory_priority(h), r.orig, r.set, r.squeeze_mem)) {
         set_memory_priority(h, r.orig.mem);
         any = true;
     }
@@ -61,6 +61,24 @@ bool restore(HANDLE h, const TreeRecord& r) {
 }
 
 }  // namespace
+
+// The squeeze (spec 9, level 2), for one member of a tree whose squeeze the journal names. A
+// member that holds what headroom set drops to the squeeze's value, and is remembered. One born at
+// the squeeze's value while it is in force inherited it from a squeezed parent, and is remembered
+// too. A member that holds anything else is left to whoever set it (D22), and is not remembered:
+// the lift will not raise it. True when the member was lowered.
+bool Trees::squeeze_one(Tree& t, DWORD pid, HANDLE h, bool born) {
+    const TreeRecord& r = t.rec;
+    if (!t.squeeze_live || r.squeeze_mem == 0 || r.squeeze_mem >= r.set.mem) return false;
+    const ULONG mem = memory_priority(h);
+    const bool lower_it = mem == r.set.mem;
+    if (!lower_it && !(born && mem == r.squeeze_mem)) return false;
+    FILETIME c{}, e{}, k{}, u{};
+    if (!GetProcessTimes(h, &c, &e, &k, &u)) return false;  // it cannot be named, so it is not touched
+    if (lower_it) set_memory_priority(h, r.squeeze_mem);
+    t.squeezed.insert(Key{pid, ft64(c)});
+    return lower_it;
+}
 
 bool set_job_affinity(HANDLE job, uint64_t mask) {
     // Only the affinity flag: no breakaway, no kill-on-close (invariant 4), no priority class (D23).
@@ -204,6 +222,18 @@ void Trees::on_port(DWORD msg, ULONG_PTR key, DWORD pid, std::vector<Key>& ended
     if (msg == JOB_OBJECT_MSG_NEW_PROCESS && !t.exempt) {
         if (const HANDLE h = open_member(pid, t.job)) {
             const Before b = lower(h, t.rec.set);
+            if (squeeze_one(t, pid, h, true))
+                note("member_squeezed", Line().u("pid", pid).u("root", t.rec.root.pid).s("why",
+                     "a new member of a tree that is squeezed: its memory priority goes to very low with the rest (9, level 2)"));
+            // Born under a squeeze that has been lifted since, and announced only now: it still holds
+            // the squeeze's value, which no later lift would take off it.
+            FILETIME made{}, e2{}, k2{}, u2{};
+            if (!t.squeeze_live && t.lifted_mem != 0 && t.lifted_mem < t.rec.set.mem && memory_priority(h) == t.lifted_mem &&
+                GetProcessTimes(h, &made, &e2, &k2, &u2) && ft64(made) <= t.lifted_at) {
+                set_memory_priority(h, t.rec.set.mem);
+                note("member_unsqueezed", Line().u("pid", pid).u("root", t.rec.root.pid).s("why",
+                     "born under a squeeze that has been lifted since: back to what was set (9)"));
+            }
             if (b.changed)
                 note("member_lowered", Line()
                                            .u("pid", pid)
@@ -294,6 +324,7 @@ void Trees::update_exemptions(DWORD fg_pid, const std::vector<DWORD>& audio_pids
             if (!t.exempt) {
                 const int n = restore_job(t.job, t.rec, full_mask);
                 t.exempt = true;
+                t.squeezed.clear();  // every member that held the squeeze's value has its original back
                 note("exempt", Line()
                                    .u("root", t.rec.root.pid)
                                    .s("job", utf8(t.rec.job))
@@ -304,16 +335,107 @@ void Trees::update_exemptions(DWORD fg_pid, const std::vector<DWORD>& audio_pids
             }
         } else if (t.exempt && now >= t.exempt_until) {
             set_job_affinity(t.job, fence_);
+            int squeezed_again = 0;
             for (const DWORD pid : job_members(t.job)) {
                 if (const HANDLE h = open_member(pid, t.job)) {
                     lower(h, t.rec.set);
+                    if (squeeze_one(t, pid, h, false)) ++squeezed_again;  // as the limits stand now: squeezed, if memory is short
                     CloseHandle(h);
                 }
             }
             t.exempt = false;
-            note("reapply", Line().u("root", t.rec.root.pid).s("job", utf8(t.rec.job)).s("why", "the grace period passed"));
+            note("reapply", Line()
+                                .u("root", t.rec.root.pid)
+                                .s("job", utf8(t.rec.job))
+                                .i("squeezed", squeezed_again)
+                                .s("why", squeezed_again != 0 ? "the grace period passed; memory is short, so its members are at very low again"
+                                                              : "the grace period passed"));
         }
     }
+}
+
+int Trees::mark_squeezed(ULONG mem) {
+    int n = 0;
+    for (auto& [id, t] : trees_) {
+        if (t.rec.squeeze_mem != 0 || mem == 0 || mem >= t.rec.set.mem) continue;
+        t.rec.squeeze_mem = mem;
+        ++n;
+    }
+    return n;
+}
+
+int Trees::apply_squeeze() {
+    int n = 0;
+    for (auto& [id, t] : trees_) {
+        if (t.rec.squeeze_mem == 0) continue;
+        t.squeeze_live = true;  // the caller has written the journal with the mark (journal first)
+        // An exempt tree has its originals back; it is squeezed when its limits return.
+        if (t.exempt) continue;
+        for (const DWORD pid : job_members(t.job)) {
+            if (const HANDLE h = open_member(pid, t.job)) {
+                if (squeeze_one(t, pid, h, false)) ++n;
+                CloseHandle(h);
+            }
+        }
+    }
+    return n;
+}
+
+int Trees::lift_squeeze() {
+    int n = 0;
+    for (auto& [id, t] : trees_) {
+        if (t.rec.squeeze_mem == 0) continue;
+        // Only what the squeeze lowered, or what was born at its value, goes back up. A member that
+        // sat at that value by its own choice before the squeeze comes out as it went in.
+        if (!t.squeezed.empty() && t.rec.squeeze_mem != t.rec.set.mem) {
+            for (const DWORD pid : job_members(t.job)) {
+                if (const HANDLE h = open_member(pid, t.job)) {
+                    FILETIME c{}, e{}, k{}, u{};
+                    if (GetProcessTimes(h, &c, &e, &k, &u) && t.squeezed.count(Key{pid, ft64(c)}) != 0 &&
+                        memory_priority(h) == t.rec.squeeze_mem) {
+                        set_memory_priority(h, t.rec.set.mem);
+                        ++n;
+                    }
+                    CloseHandle(h);
+                }
+            }
+        }
+        t.lifted_mem = t.rec.squeeze_mem;
+        t.lifted_at = precise_now();  // compared with creation times in on_port: the precise clock (F27)
+        t.squeezed.clear();
+        t.squeeze_live = false;
+        t.rec.squeeze_mem = 0;
+    }
+    return n;
+}
+
+std::vector<Trees::Usage> Trees::usage() const {
+    std::vector<Usage> out;
+    for (const auto& [id, t] : trees_) {
+        JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION a{};
+        if (!QueryInformationJobObject(t.job, JobObjectBasicAndIoAccountingInformation, &a, sizeof(a), nullptr)) continue;
+        Usage u;
+        u.root = t.rec.root;
+        u.cpu = static_cast<uint64_t>(a.BasicInfo.TotalUserTime.QuadPart + a.BasicInfo.TotalKernelTime.QuadPart);
+        u.written = a.IoInfo.WriteTransferCount;
+        out.push_back(u);
+    }
+    return out;
+}
+
+std::vector<Key> Trees::member_keys(const Key& root) const {
+    std::vector<Key> out;
+    for (const auto& [id, t] : trees_) {
+        if (!(t.rec.root == root)) continue;
+        for (const DWORD pid : job_members(t.job)) {
+            if (const HANDLE h = open_member(pid, t.job)) {
+                FILETIME c{}, e{}, k{}, u{};
+                if (GetProcessTimes(h, &c, &e, &k, &u)) out.push_back(Key{pid, ft64(c)});
+                CloseHandle(h);
+            }
+        }
+    }
+    return out;
 }
 
 void Trees::restore_all(uint64_t full_mask) {
@@ -425,6 +547,7 @@ void selftest_trees(Checks& c) {
         // The members are cmd, its console host (F20) and ping; ping is the child to check.
         const std::vector<DWORD> members = trees.member_pids();
         bool child_fenced = false;
+        DWORD ping_pid = 0;
         for (const DWORD pid : members) {
             if (pid == pi.dwProcessId) continue;
             const HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
@@ -433,11 +556,53 @@ void selftest_trees(Checks& c) {
             wchar_t img[1024];
             DWORD n = 1024;
             if (!QueryFullProcessImageNameW(h, 0, img, &n) || n < 9 || _wcsicmp(img + n - 9, L"\\PING.EXE") != 0) continue;
+            ping_pid = pid;
             DWORD_PTR cm = 0, cs = 0;
             child_fenced = GetProcessAffinityMask(h, &cm, &cs) && cm == fence &&
                            GetPriorityClass(h) == BELOW_NORMAL_PRIORITY_CLASS;
         }
         check(c, members.size() >= 2 && child_fenced, "trees: a child the root starts is in the tree, fenced and demoted");
+        // A squeeze that is marked but not yet journalled lowers nothing: here, when a tree's limits
+        // return after an exemption (the same test guards a member that joins, in on_port).
+        trees.mark_squeezed(MEMORY_PRIORITY_VERY_LOW);
+        trees.update_exemptions(pi.dwProcessId, {}, 10.0, 1.0, 1.0, full);  // the root "owns the foreground": limits lifted
+        const bool limits_lifted = memory_priority(pi.hProcess) == MEMORY_PRIORITY_NORMAL;
+        trees.update_exemptions(0, {}, 20.0, 1.0, 1.0, full);  // the grace period has passed: the limits return
+        const bool only_what_was_set = memory_priority(pi.hProcess) == MEMORY_PRIORITY_LOW;
+        trees.lift_squeeze();  // unmarked again, for what follows
+        check(c, limits_lifted && only_what_was_set,
+              "trees: a squeeze that is marked but not yet journalled lowers nothing when a tree's limits return");
+        // The squeeze: marked in the record first, then the members that hold what headroom set drop
+        // to very low; lifted, they are back at low. The ping stands for a member that sits at very
+        // low by its own choice: the squeeze does not count it, and the lift does not raise it. The
+        // tree is left squeezed for the restore below.
+        const HANDLE own =
+            ping_pid != 0 ? OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ping_pid) : nullptr;
+        if (own != nullptr) set_memory_priority(own, MEMORY_PRIORITY_VERY_LOW);
+        const int marked = trees.mark_squeezed(MEMORY_PRIORITY_VERY_LOW);
+        const bool rec_marked = trees.records().size() == 1 && trees.records()[0].squeeze_mem == MEMORY_PRIORITY_VERY_LOW;
+        const bool not_yet = memory_priority(pi.hProcess) == MEMORY_PRIORITY_LOW;
+        const int squeezed = trees.apply_squeeze();
+        const bool very_low = memory_priority(pi.hProcess) == MEMORY_PRIORITY_VERY_LOW;
+        const int lifted = trees.lift_squeeze();
+        const bool low_again = memory_priority(pi.hProcess) == MEMORY_PRIORITY_LOW && trees.records()[0].squeeze_mem == 0;
+        const bool own_kept = own != nullptr && memory_priority(own) == MEMORY_PRIORITY_VERY_LOW;
+        // The same ping now stands for a member born under the squeeze whose arrival the job reports
+        // only after the lift: it still holds the squeeze's value, and is put back to what was set.
+        std::vector<Key> none_ended;
+        trees.on_port(JOB_OBJECT_MSG_NEW_PROCESS, 1, ping_pid, none_ended);
+        const bool late_one_raised = own != nullptr && memory_priority(own) == MEMORY_PRIORITY_LOW;
+        if (own != nullptr) CloseHandle(own);
+        trees.mark_squeezed(MEMORY_PRIORITY_VERY_LOW);
+        trees.apply_squeeze();
+        check(c, marked == 1 && rec_marked && not_yet && squeezed >= 1 && very_low && lifted == squeezed && low_again &&
+                     memory_priority(pi.hProcess) == MEMORY_PRIORITY_VERY_LOW && trees.mark_squeezed(MEMORY_PRIORITY_VERY_LOW) == 0,
+              "trees: the squeeze is marked first, drops the members' memory priority to very low, and lifts back to what was set");
+        check(c, own_kept, "trees: a member at very low by its own choice is not raised when the squeeze is lifted");
+        check(c, late_one_raised, "trees: a member born under a squeeze and reported after its lift is put back to what was set");
+        const std::vector<Trees::Usage> used = trees.usage();
+        check(c, used.size() == 1 && used[0].root == root && trees.member_keys(root).size() == members.size(),
+              "trees: a tree's CPU time and bytes written come from its job, and its members by PID and creation time");
         const HANDLE again = OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, rec.job.c_str());
         const std::vector<DWORD> tight = again != nullptr ? job_members(again, 1) : std::vector<DWORD>();
         check(c, again != nullptr && tight.size() >= 2 && tight.size() == job_members(again).size(),

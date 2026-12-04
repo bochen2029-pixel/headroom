@@ -53,11 +53,27 @@ public:
     // As freeze, for a caller that knows each process by PID and creation time: a PID that has
     // passed to another process since is left alone. The emergency blow ends what it suspends, so
     // it must never take a newcomer for the process it meant.
-    // `also`: access rights the caller will need on each process afterwards. One that cannot be
-    // opened with them is not suspended: the blow passes PROCESS_TERMINATE, so that it never
-    // suspends what it could not then end.
     int freeze_exact(Key group, const std::function<std::vector<Key>()>& members, const std::function<bool()>& persist,
-                     std::string* err = nullptr, DWORD also = 0);
+                     std::string* err = nullptr);
+
+    // For a caller that holds a handle of its own to each process, opened once with every right it
+    // will need and checked against the creation time: the emergency blow, which ends what it
+    // suspends. One round, through the caller's handles, which stay the caller's: nothing is
+    // opened here, so a process that was suspended cannot become unreachable before it is ended or
+    // resumed (the review of the blow's engine, 1). A process the ledger already lists is left as it is
+    // (at most one suspension each, D20). The journal comes first, as in freeze: if it cannot be
+    // written, nothing of this round is listed or suspended and `*err` says so. Returns the
+    // processes it suspended; the caller resumes each through its own handle and calls forget().
+    std::vector<Key> freeze_held(Key group, const std::vector<std::pair<Key, HANDLE>>& held, const std::function<bool()>& persist,
+                                 std::string* err = nullptr);
+
+    // The caller has resumed this process through its own handle, or has seen it gone: its record
+    // leaves the ledger, and nothing here resumes it again. The caller writes the journal
+    // afterwards. False when the ledger did not list it.
+    bool forget(const Key& proc);
+
+    // Does the ledger list this process, and with which group was it suspended?
+    bool listed(const Key& proc, Key* group = nullptr) const;
 
     // Forgets every record whose process is gone, and resumes nothing. Returns how many went.
     int prune();

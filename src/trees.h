@@ -13,6 +13,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace headroom {
@@ -79,6 +80,32 @@ public:
     std::vector<DWORD> members_of(const Key& root) const;
     bool is_exempt(const Key& root) const;
 
+    // The memory squeeze (spec 9, level 2): while memory is short, the members' memory priority is
+    // lowered once more, to `mem`. mark_squeezed changes the records only and returns how many trees
+    // it marked: the caller writes the journal, then calls apply_squeeze (journal first). Until
+    // apply_squeeze has been called for a marked tree, nothing in it is lowered; after it, a member
+    // that joins the tree is squeezed as it arrives (on_port). lift_squeeze puts back to what
+    // headroom had set the members the squeeze lowered, and those born at its value while it was
+    // in force, and clears the marks; the caller writes the journal after it. A member that sat at
+    // the squeeze's value by its own choice before the squeeze is not raised by the lift.
+    // At every moment the record names both values headroom may have left on a member, so a restore
+    // that compares first (D22) puts the original back from either (state.h).
+    int mark_squeezed(ULONG mem);
+    int apply_squeeze();
+    int lift_squeeze();
+
+    // What each tree has used so far, from its job's accounting, exited members included: CPU time
+    // (100 ns units) and bytes written. The difference between two ticks says whether a tree is
+    // idle, and whether it is writing.
+    struct Usage {
+        Key root;
+        uint64_t cpu = 0;
+        uint64_t written = 0;
+    };
+    std::vector<Usage> usage() const;
+    // A tree's members by PID and creation time, each one checked to be in the job.
+    std::vector<Key> member_keys(const Key& root) const;
+
     void restore_all(uint64_t full_mask);  // every tree restored and closed
 
     std::vector<TreeRecord> records() const;
@@ -95,7 +122,18 @@ private:
         HANDLE job = nullptr;
         bool exempt = false;
         double exempt_until = 0;
+        // The squeeze. `squeeze_live`: the journal names it, so members may be lowered. `squeezed`:
+        // the members it lowered, and those born at its value while it was live. Only these go back
+        // up when it is lifted.
+        bool squeeze_live = false;
+        std::unordered_set<Key, KeyHash> squeezed;
+        // The last squeeze that was lifted: its value, and when (FILETIME). A member born while it
+        // was in force inherited its value; if the job announces it only after the lift, on_port
+        // raises it then, or it would keep very low for good.
+        ULONG lifted_mem = 0;
+        uint64_t lifted_at = 0;
     };
+    bool squeeze_one(Tree& t, DWORD pid, HANDLE h, bool born);
     void note(const char* event, Line l) const {
         if (log_) log_(event, std::move(l));
     }

@@ -42,8 +42,8 @@ set CXXFLAGS=/nologo /c /std:c++20 /O2 /W4 /WX /permissive- /EHsc /utf-8 /MT /DU
 set LIBS=kernel32.lib user32.lib advapi32.lib ole32.lib shell32.lib iphlpapi.lib ws2_32.lib gdi32.lib dwmapi.lib oleaut32.lib uuid.lib taskschd.lib secur32.lib
 
 rem The product. Add a source here and its object on the next line.
-set SRC=src\headroom.cpp src\nt.cpp src\snapshot.cpp src\identity.cpp src\topology.cpp src\focus.cpp src\audio.cpp src\classify.cpp src\observe.cpp src\run.cpp src\state.cpp src\pipe.cpp src\trees.cpp src\daemon.cpp src\log.cpp src\sense.cpp src\act.cpp src\config.cpp src\freeze.cpp src\ui.cpp src\autostart.cpp src\blow.cpp
-set OBJ=build\obj\headroom.obj build\obj\nt.obj build\obj\snapshot.obj build\obj\identity.obj build\obj\topology.obj build\obj\focus.obj build\obj\audio.obj build\obj\classify.obj build\obj\observe.obj build\obj\run.obj build\obj\state.obj build\obj\pipe.obj build\obj\trees.obj build\obj\daemon.obj build\obj\log.obj build\obj\sense.obj build\obj\act.obj build\obj\config.obj build\obj\freeze.obj build\obj\ui.obj build\obj\autostart.obj build\obj\blow.obj
+set SRC=src\headroom.cpp src\nt.cpp src\snapshot.cpp src\identity.cpp src\topology.cpp src\focus.cpp src\audio.cpp src\classify.cpp src\observe.cpp src\run.cpp src\state.cpp src\pipe.cpp src\trees.cpp src\daemon.cpp src\log.cpp src\sense.cpp src\act.cpp src\config.cpp src\freeze.cpp src\ram.cpp src\diskwatch.cpp src\ui.cpp src\autostart.cpp src\blow.cpp
+set OBJ=build\obj\headroom.obj build\obj\nt.obj build\obj\snapshot.obj build\obj\identity.obj build\obj\topology.obj build\obj\focus.obj build\obj\audio.obj build\obj\classify.obj build\obj\observe.obj build\obj\run.obj build\obj\state.obj build\obj\pipe.obj build\obj\trees.obj build\obj\daemon.obj build\obj\log.obj build\obj\sense.obj build\obj\act.obj build\obj\config.obj build\obj\freeze.obj build\obj\ram.obj build\obj\diskwatch.obj build\obj\ui.obj build\obj\autostart.obj build\obj\blow.obj
 
 if /i "%~1"=="spikes" goto spikes
 if /i "%~1"=="tests" goto tests

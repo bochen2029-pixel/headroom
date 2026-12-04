@@ -36,6 +36,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -45,14 +46,17 @@
 
 #include "act.h"
 #include "audio.h"
+#include "blow.h"
 #include "classify.h"
 #include "config.h"
+#include "diskwatch.h"
 #include "flatjson.h"
 #include "focus.h"
 #include "freeze.h"
 #include "identity.h"
 #include "log.h"
 #include "pipe.h"
+#include "ram.h"
 #include "sense.h"
 #include "snapshot.h"
 #include "state.h"
@@ -88,6 +92,24 @@ std::string hexmask(uint64_t m) {
     std::snprintf(b, sizeof(b), "0x%llX", static_cast<unsigned long long>(m));
     return b;
 }
+
+std::wstring env_text(const wchar_t* name) {
+    wchar_t buf[1024];
+    const DWORD n = GetEnvironmentVariableW(name, buf, 1024);
+    return n > 0 && n < 1024 ? std::wstring(buf, n) : std::wstring();
+}
+
+double gib_of(uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0); }
+
+// "Idle", for the trim (spec 9, level 2): under a twentieth of a core since the last snapshot. A
+// stricter line called a shell that only waits on its child busy on one tick in three.
+constexpr double kIdleCores = 0.05;
+
+// "Writing", for the disk watch (spec 11.1): a megabyte a second or more since the last snapshot.
+// Which volume the bytes went to is not known (the counters are per process), so at a critical
+// volume every bucket tree that is writing is paused. A tree that writes less than this would take
+// over an hour to fill the 5 GiB between the critical line and a full disk.
+constexpr double kWriterBytesPerSecond = 1024.0 * 1024.0;
 
 std::wstring self_path() {
     std::vector<wchar_t> b(32768);
@@ -180,7 +202,7 @@ const char* kUsage =
     "  behavior (harness tool trees, D40; heavy background work, D41), lowered only, restored on\n"
     "  release and on exit. Off unless given here or as `act = true` in the config: it acts on\n"
     "  processes headroom did not start. --act-only-under limits it to the trees under the given\n"
-    "  processes, for tests on a stand-in.\n"
+    "  processes, for tests on a stand-in, whether acting comes from --act or from the config.\n"
     "  The tray icon, the flyout and the hotkeys belong to the daemon on the default pipe; a daemon on\n"
     "  another pipe (HEADROOM_PIPE, as tests use) has none unless --ui. --no-ui turns them off.\n"
     "  Settings come from the config file: `headroom config`.\n"
@@ -222,7 +244,10 @@ bool parse(int argc, char** argv, Options& o) {
         else
             return false;
     }
-    if (!o.act && (!o.act_under.empty() || o.busy_min >= 0)) return false;  // they only mean something with --act
+    // --behavior-busy-min only means something with --act. A scope is taken alone: it narrows what
+    // acting may touch when `act = true` in the config turns acting on (tests/ladder.ps1 turns it
+    // off again that way).
+    if (!o.act && o.busy_min >= 0) return false;
     return o.seconds >= 0 && o.busy_min <= 1.0;
 }
 
@@ -369,9 +394,8 @@ bool validate_run(DWORD client, const Key& root, DWORD guard_pid, std::string& e
     // A creation time is precise; GetSystemTimeAsFileTime moves only on clock ticks and can read
     // earlier than a process created a moment ago. The precise clock, and never an unsigned
     // subtraction that can wrap.
-    FILETIME now{};
-    GetSystemTimePreciseAsFileTime(&now);
-    rc.age = ft64(now) > p.key.created ? ft64(now) - p.key.created : 0;
+    const uint64_t stamp = precise_now();
+    rc.age = stamp > p.key.created ? stamp - p.key.created : 0;
     rc.held = held_suspended(scratch, root);
     if (!rc.held) {
         err = "the process is running: not one the wrapper has just started";
@@ -405,6 +429,45 @@ bool all_digits(const std::string& s) { return !s.empty() && s.find_first_not_of
 
 std::string tag_target_text(const Tag& t) {
     return t.target == Tag::Target::Process ? std::to_string(t.key.pid) : utf8(t.pattern);
+}
+
+// What follows a fired whole-session blow: WSL shut down and the restart list opened, through the
+// desktop shell. Run after the daemon's lock is released, on a thread of its own with its own COM,
+// never on the UI thread under the lock: a hung Explorer would hold the pipe, the main loop,
+// --stop and Ctrl+C, and COM's modal wait could re-enter a hook that takes the lock again
+// (the review of the blow's wiring, 5).
+struct AfterBlow {
+    bool wsl = false;
+    std::vector<std::wstring> restart;
+    bool empty() const { return !wsl && restart.empty(); }
+};
+
+// What the thread after a blow says of itself: which step is under way (1-based), and when all are
+// over. The daemon's exit waits for it a bounded time and logs what it cut (the review of the wiring's fixes,
+// D4). Shared with the thread, so that one cut loose at the exit holds nothing of the daemon's, which
+// is gone by then (the final review of the blow, A7).
+struct AfterState {
+    std::atomic<int> step{0};
+    std::atomic<bool> done{true};
+};
+
+void run_after_blow(const AfterBlow& after, std::atomic<int>& step, std::atomic<bool>& done) {
+    const int steps = (after.wsl ? 1 : 0) + static_cast<int>(after.restart.size());
+    log_event("blow_after", Line().i("steps", steps).b("wsl", after.wsl).u("restart", after.restart.size()).s("why",
+              "what follows the emergency blow, after the daemon's lock, on a thread of its own"));
+    int at = 0;
+    if (after.wsl) {
+        step.store(++at);
+        const bool asked = shell_open(L"wsl.exe", L"--shutdown", true);
+        log_event("blow_wsl", Line().i("step", at).b("asked", asked).s("why", "the emergency blow shuts WSL down too ([blow] wsl = true)"));
+    }
+    for (const std::wstring& again : after.restart) {
+        step.store(++at);
+        const bool opened = shell_open(again, L"", false);
+        log_event("blow_restart", Line().i("step", at).s("program", utf8(again)).b("opened", opened).s("why",
+                  "[blow] restart: started again after the blow"));
+    }
+    done.store(true);
 }
 
 // ------------------------------------------------------------------ the daemon
@@ -465,6 +528,11 @@ private:
     std::string tags_json() const;
     std::string op_run(const Flat& f, DWORD client);
     std::string op_pause(const Flat& f, DWORD client);
+    std::string op_blow(const Flat& f, DWORD client);
+    // `after`: for a fired whole-session blow, what the caller runs once it has let go of mu_.
+    BlowReport fire_blow(const std::vector<Key>& scope, const std::string& by, int max_targets, AfterBlow* after = nullptr);
+    void fire_by_hand(const char* how, AfterBlow& after);
+    UiState::Blow blow_look();
     std::string op_resume(const Flat& f, DWORD client);
     std::string op_tag(const Flat& f, DWORD client);
     std::string handle(const std::string& req, DWORD client);  // takes mu_ itself
@@ -474,6 +542,44 @@ private:
     void act_tick(double now, const Focus& fc, bool lk, const std::vector<DWORD>& audio_pids);
     void watch_guard(double now);
     void start_ui();
+    void resources_tick(double now, DWORD fg_pid);
+    // D59: the memory ladder, at every tick of the main loop rather than with the 1 s snapshot.
+    void memory_tick(double now, bool snapshot);  // `snapshot`: resources_tick ran just before, in this loop
+
+    // Stage 2 (spec 9, 11.1), under mu_.
+    // The gate (level 1): while memory is short, new heavy work waits. `gate_wait_s = 0` in the
+    // config means the gate holds nothing.
+    bool gate_shut() const { return enabled_ && ram_last_.gate && cfg_.ram_gate_wait_s > 0; }
+    std::string gate_why() const;
+    std::string op_gate(const Flat& f, DWORD client);
+    // The squeeze (level 2): the bucket's memory priority one step lower while memory is short, and
+    // its idle and paused processes trimmed. squeeze_sync marks, journals, then lowers (D19, D22).
+    int squeeze_sync();
+    void squeeze_more();
+    // A tree with no job is in the bucket only while headroom acts on what the classifier calls
+    // heavy, and only while the classifier calls it that. Outside that it is not headroom's to hold.
+    int thaw_unlaunched(const std::function<bool(const Key&)>& which, const char* why);
+    void stop_acting(const char* why);
+    void trim_idle(double now, const char* why);
+    // Pause and resume (level 3), through the suspend ledger like `headroom pause` (D20). A bucket
+    // tree is a launched tree, or a classifier tree with processes the actuator demoted. Never one
+    // that owns the foreground or audio (invariant 1), never one with a listening socket (D41).
+    struct BucketTree {
+        Key root;
+        bool launched = false;
+        std::vector<Key> members;  // a classifier tree's demoted members at the last act tick
+    };
+    std::vector<BucketTree> bucket_trees() const;  // those not paused
+    bool may_pause(const BucketTree& t, const std::unordered_set<DWORD>& listeners, std::string& why_not) const;
+    int pausable(const std::vector<BucketTree>& trees) const;
+    int freeze_tree(const BucketTree& t);
+    void forget_thawed();
+    bool pause_newest(std::vector<BucketTree> trees, const char* event, const char* why, std::vector<Key>& paused_list);
+    void ladder_resume_oldest(const char* why);
+    void reset_ladders();
+    std::string resources_text() const;
+    std::string resources_json() const;
+    std::string resources_alert() const;
 
     Options o_;
     std::vector<Key> scope_;
@@ -507,6 +613,59 @@ private:
     Ui ui_;
     bool ui_on_ = false;
     std::vector<UiState::Item> ui_heavy_, ui_busy_;  // what the tray's menu offers, from the last act tick
+
+    // Stage 2: memory and free space, read at each snapshot, and what each ladder last said.
+    struct Volume {
+        std::wstring root;
+        VolumeNow now;
+        DiskWatch watch;
+        DiskActions last;
+        std::vector<Key> paused;  // the trees this volume's watch paused, in the order paused
+        int unread = 0;           // readings in a row that this volume did not answer
+    };
+    int release_volume(Volume& v, const char* why);
+    std::wstring test_memory_, test_disk_;  // scripted sensors: for tests, never on the default pipe
+    uint64_t test_memory_shift_ = 0;        // a test: bytes taken off the real available reading; never on the default pipe
+    MemoryNow mem_, scripted_mem_;
+    uint64_t snap_commit_used_ = 0, snap_commit_limit_ = 0;  // commit as the last snapshot read it (D59)
+    bool have_scripted_mem_ = false;
+    std::vector<VolumeNow> scripted_vols_;
+    RamLadder ram_;
+    RamActions ram_last_;
+    std::vector<Volume> volumes_;
+    bool squeezed_ = false;                                       // the squeeze is in force (level 2 and above)
+    bool squeeze_unapplied_ = false;                              // marked, but the journal could not be written: not lowered yet
+    std::unordered_map<Key, Trees::Usage, KeyHash> usage_prev_;   // each launched tree's job accounting at the last tick
+    double usage_prev_at_ = 0;
+    std::vector<Key> idle_heavy_;                                 // heavy processes that used no CPU over the last act tick
+    std::vector<Key> idle_launched_;                              // launched trees idle over the last snapshot (the review of D59, 1)
+    std::vector<BucketTree> pausable_seen_;                       // the last snapshot's bucket, for the count between snapshots
+    int pausable_last_ = 0;                                       // how many of them could be paused, as of the last snapshot
+    bool pause_pending_ = false;                                  // a pause skipped a tree with no job between snapshots
+    double last_ram_pause_ = -1e18;                               // when memory_tick last paused a tree (C5: the spacing)
+    // From the last act tick: each classifier tree's demoted members, and every process seen, so
+    // that a pause can tell a tree's new children from processes the classifier left alone.
+    std::unordered_map<Key, std::vector<Key>, KeyHash> heavy_trees_;
+    std::unordered_set<Key, KeyHash> act_seen_;
+    // For the disk watch: the bytes each classifier tree's demoted members had written at the last
+    // act tick, and which of those trees wrote since the tick before.
+    std::unordered_map<Key, uint64_t, KeyHash> heavy_written_;
+    double heavy_written_at_ = 0;
+    std::string blow_said_;        // what the last blow did, or why it was refused, for the flyout
+    double blow_said_until_ = 0;   // shown until then (now_s)
+    double blow_quiet_until_ = 0;  // a blow fired: no other until then (now_s; the review of the blow's wiring, 3)
+    std::thread after_thread_;     // what follows a fired blow (the review of the wiring's fixes, D4)
+    std::shared_ptr<AfterState> after_state_ = std::make_shared<AfterState>();  // shared with that thread (A7)
+    int after_steps_ = 0;
+    std::unordered_set<Key, KeyHash> heavy_writing_;
+    std::vector<Key> ladder_paused_;                         // trees the memory ladder paused, in the order paused
+    std::unordered_set<Key, KeyHash> pause_passed_over_;     // trees a pause passed over, each logged once
+    DWORD fg_pid_ = 0;                                       // the foreground window's process at the last tick; 0 while locked
+    // Heavy trees with no job that have the foreground window's process or an audio session under
+    // their root, and until when that protects them (the grace periods of 5.1), from the act tick.
+    std::unordered_map<Key, double, KeyHash> heavy_exempt_until_;
+    std::wstring test_foreground_;  // a test: a file holding the PID that owns the foreground; never on the default pipe
+    std::wstring test_hold_;        // a test: a file holding how many ms each reading holds the lock, as a long trim would
 };
 
 void Daemon::apply_settings(const Settings& s, bool first, const std::vector<std::string>& warnings) {
@@ -527,9 +686,12 @@ void Daemon::apply_settings(const Settings& s, bool first, const std::vector<std
         apply_fence();
         save();
     }
-    if (!acting() && actuator_.size() != 0) {
-        actuator_.restore_all("acting on other processes was turned off in the config");
-        save();
+    if (!acting()) {
+        if (actuator_.size() != 0) {
+            actuator_.restore_all("acting on other processes was turned off in the config");
+            save();
+        }
+        stop_acting("acting on other processes was turned off in the config: the tree is no longer headroom's to hold");
     }
     // What changed, in the file's own words, for the log; and whether it changes who governs what.
     std::string what;
@@ -553,8 +715,11 @@ void Daemon::apply_settings(const Settings& s, bool first, const std::vector<std
                             .u("warnings", warnings.size())
                             .s("first_warning", warnings.empty() ? std::string() : warnings[0])
                             .s("why", "the config changed and was read again"));
+    // The blow's key, its button and its confirmation too: unbinding the key or turning the button
+    // off takes effect now, not at the next start (the review of the blow's wiring, 4).
     if (ui_on_ && (cfg_.tray != old.tray || cfg_.flyout != old.flyout || cfg_.flyout_ms != old.flyout_ms ||
-                   cfg_.hotkey_up != old.hotkey_up || cfg_.hotkey_down != old.hotkey_down || cfg_.hotkey_toggle != old.hotkey_toggle))
+                   cfg_.hotkey_up != old.hotkey_up || cfg_.hotkey_down != old.hotkey_down || cfg_.hotkey_toggle != old.hotkey_toggle ||
+                   cfg_.hotkey_blow != old.hotkey_blow || cfg_.blow_button != old.blow_button || cfg_.blow_confirm != old.blow_confirm))
         ui_.configure(ui_config());
     // A change of who governs what is shown, not only logged: the config file is writable by
     // everything the user runs, the bucket included (D45's known limit).
@@ -590,6 +755,7 @@ void Daemon::set_enabled(bool on, DWORD client, const char* how) {
         resumed = freezer_.thaw_all("the governor was turned off (6.7)");
         actuator_.restore_all("the governor was turned off (6.7)");
         trees_.update_exemptions(0, {}, now_, 0, 0, full_, true);
+        reset_ladders();  // nothing is judged while it is off; on again, both ladders start from ok
     }
     save();
     log_event(on ? "on" : "off", Line()
@@ -644,9 +810,399 @@ std::string Daemon::status_text() {
         text += ", not acting on other processes";
     if (!tags_.empty()) text += ", " + std::to_string(tags_.size()) + " tag(s)";
     text += "; guard " + std::to_string(guard_.dwProcessId);
+    text += resources_text();
     if (!cfg_error_.empty()) text += "; CONFIG REFUSED: " + cfg_error_;
     if (!journal_ok_) text += "; THE JOURNAL CANNOT BE WRITTEN: nothing more is restricted until it can";
     return text;
+}
+
+// Memory and free space as the last snapshot read them, and what each ladder says (spec 9, 11.1).
+std::string Daemon::resources_text() const {
+    std::string text;
+    char b[320];
+    if (mem_.ok) {
+        const RamSettings& rs = ram_.settings();
+        std::snprintf(b, sizeof(b), "; memory %s%s: %.1f GiB available against a margin of %.1f, commit %.1f of %.1f GiB",
+                      ram_level_name(ram_last_.level), gate_shut() ? " (the gate is shut)" : "", gib_of(mem_.available),
+                      gib_of(rs.margin), gib_of(mem_.commit_used), gib_of(mem_.commit_limit));
+        text += b;
+        if (!ladder_paused_.empty()) text += " (" + std::to_string(ladder_paused_.size()) + " tree(s) paused for it)";
+        if (test_memory_.empty() && test_memory_shift_ != 0) {
+            std::snprintf(b, sizeof(b), " (A TEST: %.1f GiB is taken off the real reading)", gib_of(test_memory_shift_));
+            text += b;
+        }
+    }
+    for (const Volume& v : volumes_) {
+        std::snprintf(b, sizeof(b), "; %s %s: %.1f GiB free%s", utf8(v.root).c_str(), disk_level_name(v.last.level), gib_of(v.now.free),
+                      v.last.writers_held ? " (writers paused)" : "");
+        text += b;
+    }
+    if (!enabled_ && !text.empty()) text += " (not judged while the governor is off)";
+    return text;
+}
+
+std::string Daemon::resources_json() const {
+    const RamSettings& rs = ram_.settings();
+    std::string j = "\"alert\":\"" + json_escape(resources_alert()) + "\",\"memory\":{\"read\":" + (mem_.ok ? "true" : "false") +
+                    ",\"scripted\":" +
+                    (test_memory_.empty() ? "false" : "true") + ",\"shift\":" +
+                    std::to_string(test_memory_.empty() ? test_memory_shift_ : 0) + ",\"total\":" + std::to_string(mem_.total) +
+                    ",\"available\":" +
+                    std::to_string(mem_.available) + ",\"margin\":" + std::to_string(rs.margin) + ",\"commit_used\":" +
+                    std::to_string(mem_.commit_used) + ",\"commit_limit\":" + std::to_string(mem_.commit_limit) +
+                    ",\"commit_headroom\":" + std::to_string(rs.commit_headroom) + ",\"level\":" +
+                    std::to_string(static_cast<int>(ram_last_.level)) + ",\"level_name\":\"" + ram_level_name(ram_last_.level) +
+                    "\",\"gate\":" + (gate_shut() ? "true" : "false") + ",\"gate_wait_s\":" + std::to_string(cfg_.ram_gate_wait_s) +
+                    ",\"squeezed\":" + (squeezed_ ? "true" : "false") + ",\"paused\":[";
+    for (size_t i = 0; i < ladder_paused_.size(); ++i) j += (i ? "," : "") + std::to_string(ladder_paused_[i].pid);
+    j += "]},\"volumes\":[";
+    bool first = true;
+    for (const Volume& v : volumes_) {
+        const DiskSettings& ds = v.watch.settings();
+        j += std::string(first ? "" : ",") + "{\"root\":\"" + json_escape(utf8(v.root)) + "\",\"free\":" + std::to_string(v.now.free) +
+             ",\"total\":" + std::to_string(v.now.total) + ",\"warn_free\":" + std::to_string(ds.warn_free) + ",\"critical_free\":" +
+             std::to_string(ds.critical_free) + ",\"level\":\"" + disk_level_name(v.last.level) + "\",\"writers_held\":" +
+             (v.last.writers_held ? "true" : "false") + ",\"paused\":[";
+        for (size_t i = 0; i < v.paused.size(); ++i) j += (i ? "," : "") + std::to_string(v.paused[i].pid);
+        j += "]}";
+        first = false;
+    }
+    return j + "]";
+}
+
+// What the tray should flag: memory at level 3 or above, or a volume at critical. Empty: nothing.
+std::string Daemon::resources_alert() const {
+    std::string alert;
+    char b[200];
+    if (static_cast<int>(ram_last_.level) >= static_cast<int>(RamLevel::Pause)) {
+        std::snprintf(b, sizeof(b), "memory short (%s): %.1f GiB available", ram_level_name(ram_last_.level), gib_of(mem_.available));
+        alert = b;
+    }
+    for (const Volume& v : volumes_) {
+        if (v.last.level != DiskLevel::Critical) continue;
+        std::snprintf(b, sizeof(b), "%s%s nearly full: %.1f GiB free", alert.empty() ? "" : "; ", utf8(v.root).c_str(), gib_of(v.now.free));
+        alert += b;
+    }
+    return alert;
+}
+
+int Daemon::squeeze_sync() {
+    const int marked = trees_.mark_squeezed(MEMORY_PRIORITY_VERY_LOW) + actuator_.mark_squeezed(MEMORY_PRIORITY_VERY_LOW);
+    if (marked == 0 && !squeeze_unapplied_) return 0;
+    // The journal names the squeeze before any process is lowered, so a restore knows both values.
+    // If it cannot be written, nothing is lowered; the marks stand, and the next tick tries again.
+    squeeze_unapplied_ = !save();
+    if (squeeze_unapplied_) return 0;
+    int unmarked = 0;
+    const int lowered = trees_.apply_squeeze() + actuator_.apply_squeeze(&unmarked);
+    // A process the squeeze left alone lost its mark: the journal should not go on naming a
+    // squeeze for it. Best effort: a stale mark only matters if the daemon dies before the next write.
+    if (unmarked != 0) save();
+    return lowered;
+}
+
+// Resumes every paused tree that has no job and that `which` picks. Only the ladders pause such
+// trees. Returns how many trees it resumed.
+int Daemon::thaw_unlaunched(const std::function<bool(const Key&)>& which, const char* why) {
+    std::unordered_set<Key, KeyHash> launched;
+    for (const TreeRecord& r : trees_.records()) launched.insert(r.root);
+    int trees = 0, resumed = 0;
+    for (const Key& group : freezer_.groups()) {
+        if (launched.count(group) != 0 || !which(group)) continue;
+        resumed += freezer_.thaw(group, why);
+        ++trees;
+    }
+    if (trees != 0) {
+        save();
+        log_event("unpause", Line().u("trees", trees).i("resumed", resumed).s("kind", "demoted").s("why", why));
+        changed(true);
+    }
+    return trees;
+}
+
+// Acting on what the classifier calls heavy has stopped. What the last act tick knew about those
+// trees is dropped, so that neither ladder can reach for them (finding 2 of the review of stage 2),
+// and whichever of them is paused is resumed.
+void Daemon::stop_acting(const char* why) {
+    heavy_trees_.clear();
+    heavy_writing_.clear();
+    heavy_written_.clear();
+    heavy_exempt_until_.clear();
+    act_seen_.clear();
+    idle_heavy_.clear();
+    thaw_unlaunched([](const Key&) { return true; }, why);
+}
+
+// While a squeeze lasts, whatever has entered the bucket since is lowered with the rest, and that
+// is said each time it lowers anything (invariant 8).
+void Daemon::squeeze_more() {
+    const int lowered = squeeze_sync();
+    if (lowered != 0)
+        log_event("squeeze", Line().i("processes", lowered).s("level", ram_level_name(ram_last_.level)).b("more", true).s("why",
+                  "memory is still short: what has entered the bucket since is lowered to very low too (9, level 2)"));
+}
+
+// The trim (spec 9, level 2), at most as often as the ladder says: the working sets of bucket
+// processes that are paused, or that have been idle since the last tick. An active one would only
+// fault its pages straight back. Never a tree that owns the foreground or audio (invariant 1).
+void Daemon::trim_idle(double now, const char* why) {
+    int n = 0, refused = 0;
+    uint64_t before = 0, after = 0;
+    std::unordered_set<Key, KeyHash> done;
+    std::string pids;  // which processes, for the log (invariant 8): the first 64 of them
+    const auto trim = [&](const Key& k) {
+        if (!done.insert(k).second) return;
+        const Trimmed t = trim_working_set(k);
+        if (!t.ok) {
+            ++refused;  // it exited, or it is not ours to trim
+            return;
+        }
+        if (n < 64) pids += (pids.empty() ? "" : ",") + std::to_string(k.pid);
+        ++n;
+        before += t.before;
+        after += t.after;
+    };
+    for (const FrozenRecord& z : freezer_.records()) trim(z.proc);
+    const int paused = n;
+    (void)now;
+    int idle_trees = 0;
+    // Idle: under kIdleCores over the last snapshot, by the job's own accounting (resources_tick).
+    for (const Key& root : idle_launched_) {
+        if (freezer_.is_frozen(root) || trees_.is_exempt(root)) continue;
+        ++idle_trees;
+        for (const Key& k : trees_.member_keys(root)) trim(k);
+    }
+    const int launched = n - paused;
+    for (const Key& k : idle_heavy_)
+        if (actuator_.is_demoted(k)) trim(k);
+    log_event("trim", Line()
+                          .i("processes", n)
+                          .i("paused", paused)
+                          .i("in_idle_launched_trees", launched)
+                          .i("idle_launched_trees", idle_trees)
+                          .i("idle_demoted", n - paused - launched)
+                          .i("could_not", refused)
+                          .s("pids", pids)
+                          .u("working_set_before", before)
+                          .u("working_set_after", after)
+                          .s("why", why));
+}
+
+std::vector<Daemon::BucketTree> Daemon::bucket_trees() const {
+    std::vector<BucketTree> out;
+    for (const TreeRecord& r : trees_.records())
+        if (!freezer_.is_frozen(r.root)) out.push_back(BucketTree{r.root, true, {}});
+    for (const auto& [root, members] : heavy_trees_)
+        if (!members.empty() && !freezer_.is_frozen(root)) out.push_back(BucketTree{root, false, members});
+    return out;
+}
+
+bool Daemon::may_pause(const BucketTree& t, const std::unordered_set<DWORD>& listeners, std::string& why_not) const {
+    std::vector<DWORD> pids;
+    if (t.launched) {
+        if (trees_.is_exempt(t.root)) {
+            why_not = "it owns the foreground window or an audio session: it is protected (invariant 1)";
+            return false;
+        }
+        pids = trees_.members_of(t.root);
+    } else {
+        // The same protection a launched tree has through its job (6.6), for a tree with no job:
+        // one that has the foreground window's process, or one with an audio session, anywhere under
+        // its root is not paused, for the same grace period (finding 4 of the review of stage 2).
+        const auto exempt = heavy_exempt_until_.find(t.root);
+        if (exempt != heavy_exempt_until_.end() && now_ < exempt->second) {
+            why_not = "it owns the foreground window or an audio session: it is protected (invariant 1)";
+            return false;
+        }
+        for (const Key& k : t.members) pids.push_back(k.pid);
+    }
+    for (const DWORD pid : pids) {
+        if (pid == fg_pid_ && pid != 0) {
+            why_not = "it owns the foreground window: it is protected (invariant 1)";
+            return false;
+        }
+        if (listeners.count(pid) != 0) {
+            why_not = "process " + std::to_string(pid) + " in it holds a listening socket: others wait on it, and their requests would time out (D41)";
+            return false;
+        }
+    }
+    return true;
+}
+
+// How many of the trees could be paused now. With the table of listeners unreadable, none: a
+// server must never be paused (D41).
+int Daemon::pausable(const std::vector<BucketTree>& trees) const {
+    std::unordered_set<DWORD> listeners;
+    if (trees.empty() || !tcp_listeners(listeners)) return 0;
+    int n = 0;
+    std::string unused;
+    for (const BucketTree& t : trees)
+        if (may_pause(t, listeners, unused)) ++n;
+    return n;
+}
+
+// Suspends one bucket tree through the ledger: each process at most once, the journal first (D20).
+int Daemon::freeze_tree(const BucketTree& t) {
+    std::string unwritten;
+    // If a round could not be journalled, whatever an earlier round suspended is let go again:
+    // nothing stays suspended that the journal does not name (invariant 2).
+    const auto settled = [&](int n) {
+        if (unwritten.empty()) return n;
+        freezer_.thaw(t.root, "the pause could not be journalled");
+        save();
+        return 0;
+    };
+    if (t.launched)
+        return settled(freezer_.freeze(t.root, [&] { return trees_.members_of(t.root); }, [&] { return save(); }, &unwritten));
+    // A tree with no job: its demoted members, and what they have started since the act tick. A
+    // process the classifier saw and left alone (a console host, something protected) stays out.
+    // One it has not seen yet is judged here, as far as that can be done without it (finding 8 of
+    // the review of stage 2): never headroom's own, never a never-touch image, and never what
+    // descends from a process that was itself left alone or is shielded, which then shields
+    // everything it starts.
+    std::unordered_set<DWORD> never{me_};
+    if (guard_.dwProcessId != 0) never.insert(guard_.dwProcessId);
+    if (fg_pid_ != 0) never.insert(fg_pid_);
+    for (const DWORD pid : trees_.member_pids()) never.insert(pid);  // a launched tree is paused as itself
+    const Config judge = classifier_config(cfg_);
+    const auto shielded = [&](const Proc& p) {
+        if (iequals(p.image, L"headroom.exe") || iequals(p.image, L"headroomw.exe")) return true;
+        for (const std::wstring& g : judge.never_touch)
+            if (glob(g, p.image)) return true;
+        for (const Tag& tag : tags_)
+            if (!tag.heavy && tag.target == Tag::Target::Image && glob(tag.pattern, p.image)) return true;
+        return false;
+    };
+    const auto members = [&] {
+        std::vector<DWORD> out;
+        std::vector<uint8_t> scratch;
+        Table table;
+        if (!take(table, scratch)) return out;
+        const std::vector<char> in_tree = pause_set(table, t.members, act_seen_, shielded);
+        for (size_t i = 0; i < table.procs.size(); ++i)
+            if (in_tree[i] && never.count(table.procs[i].key.pid) == 0) out.push_back(table.procs[i].key.pid);
+        return out;
+    };
+    // D41 over everything that would be suspended, not only over the members the act tick stored:
+    // a process that joined since may listen.
+    std::unordered_set<DWORD> listeners;
+    if (!tcp_listeners(listeners)) return 0;
+    for (const DWORD pid : members()) {
+        if (listeners.count(pid) == 0) continue;
+        if (pause_passed_over_.insert(t.root).second)
+            log_event("pause_skipped", Line().u("root", t.root.pid).s("kind", "demoted").u("pid", pid).s("why",
+                      "a process that joined the tree since the last look holds a listening socket: others wait on it (D41)"));
+        return 0;
+    }
+    return settled(freezer_.freeze(t.root, members, [&] { return save(); }, &unwritten));
+}
+
+// What the ladders paused and something else has resumed since (the user, `headroom resume`, a
+// tree's end) is no longer theirs to resume; a group whose processes have all exited is dropped.
+void Daemon::forget_thawed() {
+    bool dropped = false;
+    for (const Key& group : freezer_.groups()) {
+        bool alive = false;
+        for (const FrozenRecord& z : freezer_.records()) {
+            if (!(z.group == group) || alive) continue;
+            if (const HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, z.proc.pid)) {
+                alive = created_of(h) == z.proc.created;
+                CloseHandle(h);
+            }
+        }
+        if (alive) continue;
+        freezer_.thaw(group, "every process of the paused tree has exited");
+        dropped = true;
+    }
+    if (dropped) save();
+    const auto gone = [&](const Key& k) { return !freezer_.is_frozen(k); };
+    ladder_paused_.erase(std::remove_if(ladder_paused_.begin(), ladder_paused_.end(), gone), ladder_paused_.end());
+    for (Volume& v : volumes_) v.paused.erase(std::remove_if(v.paused.begin(), v.paused.end(), gone), v.paused.end());
+}
+
+// Pauses the newest of the trees that may be paused, then trims it (spec 9, level 3). A tree
+// passed over is logged once, with the reason. False when nothing was paused.
+bool Daemon::pause_newest(std::vector<BucketTree> trees, const char* event, const char* why, std::vector<Key>& paused_list) {
+    std::unordered_set<DWORD> listeners;
+    if (!journal_ok_) return false;  // nothing more is suspended while the journal cannot be written (invariant 2)
+    if (!tcp_listeners(listeners)) {
+        log_event("pause_skipped", Line().s("for", event).s("why",
+                  "the table of listening sockets could not be read, so nothing is paused: a server must never be (D41)"));
+        return false;
+    }
+    std::sort(trees.begin(), trees.end(), [](const BucketTree& a, const BucketTree& b) { return a.root.created > b.root.created; });
+    for (const BucketTree& t : trees) {
+        std::string why_not;
+        if (!may_pause(t, listeners, why_not)) {
+            if (pause_passed_over_.insert(t.root).second)
+                log_event("pause_skipped", Line().s("for", event).u("root", t.root.pid).s("kind", t.launched ? "launched" : "demoted").s("why", why_not));
+            continue;
+        }
+        const int n = freeze_tree(t);
+        if (n == 0) continue;  // it ended meanwhile: the next newest
+        paused_list.push_back(t.root);
+        save();
+        int trimmed = 0, listed = 0;
+        uint64_t before = 0, after = 0;
+        std::string pids;  // which processes were suspended, for the log (invariant 8): the first 64
+        for (const FrozenRecord& z : freezer_.records()) {
+            if (!(z.group == t.root)) continue;
+            if (listed++ < 64) pids += (pids.empty() ? "" : ",") + std::to_string(z.proc.pid);
+            const Trimmed r = trim_working_set(z.proc);
+            if (!r.ok) continue;
+            ++trimmed;
+            before += r.before;
+            after += r.after;
+        }
+        log_event(event, Line()
+                             .u("root", t.root.pid)
+                             .s("kind", t.launched ? "launched" : "demoted")
+                             .i("suspended", n)
+                             .s("pids", pids)
+                             .i("trimmed", trimmed)
+                             .u("working_set_before", before)
+                             .u("working_set_after", after)
+                             .s("why", why));
+        std::fprintf(stderr, "headroom daemon: paused tree %lu (%d process(es)): %s\n", t.root.pid, n, why);
+        return true;
+    }
+    return false;
+}
+
+void Daemon::ladder_resume_oldest(const char* why) {
+    if (ladder_paused_.empty()) return;
+    const auto oldest = std::min_element(ladder_paused_.begin(), ladder_paused_.end(),
+                                         [](const Key& a, const Key& b) { return a.created < b.created; });
+    const Key root = *oldest;
+    const int n = freezer_.thaw(root, why);
+    // One that is there and could not be resumed stays in the ledger (freeze.h): the tree then
+    // stays on this list too, and the next resume tries it again.
+    if (!freezer_.is_frozen(root)) ladder_paused_.erase(oldest);
+    save();
+    log_event("ram_resume", Line().u("root", root.pid).i("resumed", n).s("why", why));
+    std::fprintf(stderr, "headroom daemon: resumed tree %lu (%d process(es)): %s\n", root.pid, n, why);
+}
+
+void Daemon::reset_ladders() {
+    heavy_trees_.clear();  // what the last act tick knew does not outlive the governor being off
+    heavy_writing_.clear();
+    heavy_written_.clear();
+    act_seen_.clear();
+    idle_heavy_.clear();
+    ladder_paused_.clear();  // whatever was paused has been resumed with everything else (6.7)
+    pause_passed_over_.clear();
+    for (Volume& v : volumes_) v.paused.clear();
+    if (squeezed_) {  // the processes already have their originals back; the marks go too
+        trees_.lift_squeeze();
+        actuator_.lift_squeeze();
+        squeezed_ = false;
+    }
+    ram_ = RamLadder(ram_.settings());
+    ram_last_ = RamActions{};
+    for (Volume& v : volumes_) {
+        v.watch = DiskWatch(v.watch.settings());
+        v.last = DiskActions{};
+    }
 }
 
 std::string Daemon::status_json() {
@@ -664,7 +1220,8 @@ std::string Daemon::status_json() {
            ",\"config_error\":\"" +
            json_escape(cfg_error_) + "\",\"ui\":" + (ui_on_ ? "true" : "false") + ",\"tray\":" +
            (ui_on_ && ui_.tray_shown() ? "true" : "false") + ",\"hotkeys\":\"" +
-           json_escape(ui_on_ ? ui_.hotkeys() : std::string()) + "\",\"trees\":" + trees_.status_json() + "}";
+           json_escape(ui_on_ ? ui_.hotkeys() : std::string()) + "\"," + resources_json() + ",\"trees\":" + trees_.status_json() +
+           "}";
 }
 
 std::string Daemon::tags_json() const {
@@ -698,6 +1255,16 @@ std::string Daemon::op_run(const Flat& f, DWORD client) {
     };
     if (class_rank(set.cls) > class_rank(orig.cls) || set.io > orig.io || set.mem > orig.mem)
         return refuse("a request may only lower (D23)");
+    // The gate (spec 9, level 1). The wrapper asks before it creates its command (op "gate"); this
+    // is for the moment in between, when memory ran short after it asked. The command has not run
+    // an instruction yet, so the wrapper ends it and waits again. A wrapper that has already
+    // waited its full time says so, and is let in.
+    const bool overdue = f.boolean("overdue");
+    if (gate_shut() && !overdue) {
+        const std::string held = gate_why();
+        log_event("gate_wait", Line().u("client", client).u("pid", root.pid).s("why", held + ": the gate shut after the wrapper asked"));
+        return Line().b("ok", false).b("wait", true).s("error", held).str();
+    }
     if (!validate_run(client, root, guard_.dwProcessId, why, rc)) return refuse(why);
     // §13.4: the journal names the tree, with the guard's own handle to its job, before the
     // process is put in it (D35, F14). That write is also the record of a tree that was adopted,
@@ -728,8 +1295,11 @@ std::string Daemon::op_run(const Flat& f, DWORD client) {
                            .u("set_io", set.io)
                            .u("set_mem", set.mem)
                            .b("governing", enabled_)
-                           .s("why", enabled_ ? "headroom run started it (6.1): its own tree job, under the fence"
-                                              : "headroom run started it (6.1): its own tree job; the governor is off, so no limits"));
+                           .i("waited_s", f.i64("waited_s"))
+                           .b("overdue", overdue)
+                           .s("why", overdue    ? "headroom run started it after waiting its full time at the gate (9): its own tree job, under the fence"
+                                     : enabled_ ? "headroom run started it (6.1): its own tree job, under the fence"
+                                                : "headroom run started it (6.1): its own tree job; the governor is off, so no limits"));
     changed();
     return Line()
         .b("ok", true)
@@ -738,6 +1308,27 @@ std::string Daemon::op_run(const Flat& f, DWORD client) {
         .i("cores", std::popcount(enabled_ ? fence_ : full_))
         .b("governing", enabled_)
         .str();
+}
+
+// Why the gate is shut, in the wrapper's one line and in the log.
+std::string Daemon::gate_why() const {
+    char b[240];
+    std::snprintf(b, sizeof(b), "memory is short (level %d, %s): %.1f GiB available against a margin of %.1f, %.1f GiB of commit free",
+                  static_cast<int>(ram_last_.level), ram_level_name(ram_last_.level), gib_of(mem_.available),
+                  gib_of(ram_.settings().margin), gib_of(mem_.commit_free()));
+    return b;
+}
+
+// What a wrapper asks before it creates its command, and again every second while it waits
+// (spec 9, level 1; 13.2 step 2). The first question at a shut gate is logged: holding a launch
+// back is an enforcement action (invariant 8).
+std::string Daemon::op_gate(const Flat& f, DWORD client) {
+    const bool shut = gate_shut();
+    const std::string held = shut ? gate_why() : std::string();
+    if (shut && f.boolean("first"))
+        log_event("gate_wait", Line().u("client", client).i("wait_s", cfg_.ram_gate_wait_s).s("why",
+                  held + ": a `headroom run` waits before it starts its command (9, level 1)"));
+    return Line().b("ok", true).b("gate", shut).i("wait_s", cfg_.ram_gate_wait_s).s("why", held).str();
 }
 
 // `headroom pause <pid>`: the tree headroom started that holds the process is suspended, each of
@@ -794,8 +1385,18 @@ std::string Daemon::op_resume(const Flat& f, DWORD client) {
     }
     const DWORD pid = static_cast<DWORD>(f.u64("pid"));
     Key root;
-    if (!trees_.find_by_pid(pid, root) || !freezer_.is_frozen(root))
-        return Line().b("ok", false).s("error", "process " + std::to_string(pid) + " is not in a paused tree").str();
+    bool found = trees_.find_by_pid(pid, root) && freezer_.is_frozen(root);
+    if (!found) {
+        // A paused tree that has no job (one the ladder paused): found in the ledger, by its root
+        // or by any process suspended with it.
+        for (const FrozenRecord& z : freezer_.records()) {
+            if (z.proc.pid != pid && z.group.pid != pid) continue;
+            root = z.group;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return Line().b("ok", false).s("error", "process " + std::to_string(pid) + " is not in a paused tree").str();
     const int n = freezer_.thaw(root, "asked for with `headroom resume`");
     save();
     log_event("unpause", Line().u("client", client).u("root", root.pid).i("resumed", n).s("why", "asked for with `headroom resume`"));
@@ -886,12 +1487,15 @@ std::string Daemon::handle(const std::string& req, DWORD client) {
             .u("bucket_class", cfg_.bucket.cls)
             .u("bucket_io", cfg_.bucket.io)
             .u("bucket_mem", cfg_.bucket.mem)
+            .b("gate", gate_shut())
+            .i("gate_wait_s", cfg_.ram_gate_wait_s)
             .str();
     if (op == "run") return op_run(f, client);
     if (op == "status") return status_json();
     if (op == "status_text") return Line().b("ok", true).s("text", status_text()).str();
     if (op == "tags") return tags_json();
-    if (op != "level" && op != "enable" && op != "pause" && op != "resume" && op != "tag" && op != "quit")
+    if (op == "gate") return op_gate(f, client);
+    if (op != "level" && op != "enable" && op != "pause" && op != "resume" && op != "tag" && op != "quit" && op != "blow")
         return Line().b("ok", false).s("error", "unknown op").str();
 
     // Everything from here changes how the bucket is governed (D45).
@@ -917,6 +1521,7 @@ std::string Daemon::handle(const std::string& req, DWORD client) {
     }
     if (op == "pause") return op_pause(f, client);
     if (op == "resume") return op_resume(f, client);
+    if (op == "blow") return op_blow(f, client);
     if (op == "quit") {
         // A clean exit: the main loop restores everything, then the process ends (invariant 3).
         stop_why_ = "asked to stop by process " + std::to_string(client) + " (`headroom daemon --stop`)";
@@ -977,6 +1582,89 @@ void Daemon::act_tick(double now, const Focus& fc, bool lk, const std::vector<DW
     }
     actuator_.apply(plan);
     if (!plan.demote.empty() || !plan.release.empty() || !plan.gone.empty()) save();
+    // A paused tree with no job that holds something protected or never-touch now (a protect tag,
+    // a rule that changed) is resumed at once: nothing protected stays suspended (invariant 1).
+    // That is asked of its root and of every process the ledger lists for it: a tag may name one
+    // member, which the first version, asking the root alone, left suspended (problem 1 of
+    // the review of stage 2's fixes). If memory is still short the ladder pauses the tree again,
+    // and what is protected is then left out of the pause.
+    const auto shielded = [&](const Key& k) {
+        const int at = table.find(k);
+        if (at < 0 || static_cast<size_t>(at) >= verdicts.size()) return false;
+        const Class cls = verdicts[static_cast<size_t>(at)].cls;
+        return cls == Class::NeverTouch || cls == Class::Protected;
+    };
+    std::unordered_set<Key, KeyHash> holds_shielded;
+    for (const FrozenRecord& z : freezer_.records())
+        if (shielded(z.proc)) holds_shielded.insert(z.group);
+    thaw_unlaunched([&](const Key& group) { return shielded(group) || holds_shielded.count(group) != 0; },
+                    "its tree holds something protected now, and nothing protected stays suspended (invariant 1)");
+    // Which heavy trees have the foreground window's process, or a process with an audio session,
+    // somewhere under their root: by lineage, whatever the processes in between are called. Such a
+    // tree is not paused, and one that is paused is resumed (6.6).
+    {
+        std::unordered_set<int> roots;
+        for (const Verdict& x : verdicts)
+            if (x.cls == Class::Heavy && x.tree >= 0) roots.insert(x.tree);
+        const auto protect_above = [&](DWORD pid, double grace_s) {
+            if (pid == 0) return;
+            for (int at = table.find(pid), hops = 0; at >= 0 && hops < 64; at = in.procs[static_cast<size_t>(at)].parent, ++hops) {
+                const size_t a = static_cast<size_t>(at);
+                if (a >= verdicts.size()) break;
+                const int root = roots.count(at) != 0 ? at : verdicts[a].cls == Class::Heavy ? verdicts[a].tree : -1;
+                if (root < 0 || static_cast<size_t>(root) >= in.procs.size()) continue;
+                double& until = heavy_exempt_until_[in.procs[static_cast<size_t>(root)].key];
+                until = std::max(until, now + grace_s);
+            }
+        };
+        protect_above(in.foreground_pid, cfg_.foreground_grace_s);
+        for (const DWORD pid : audio_pids) protect_above(pid, cfg_.audio_grace_s);
+        for (auto it = heavy_exempt_until_.begin(); it != heavy_exempt_until_.end();)
+            it = it->second < now ? heavy_exempt_until_.erase(it) : std::next(it);
+        thaw_unlaunched([&](const Key& group) { return heavy_exempt_until_.count(group) != 0; },
+                        "its tree owns the foreground window or an audio session (6.6)");
+    }
+    if (squeezed_) squeeze_more();  // what was demoted just now is squeezed with the rest (spec 9, level 2)
+    // For the trim: the heavy processes that used no CPU over the last interval.
+    // Heavy anywhere on the machine, in scope or not: trim_idle takes only those headroom demoted.
+    // One watched for under a second is not called idle yet.
+    idle_heavy_.clear();
+    for (size_t i = 0; i < verdicts.size() && i < in.procs.size(); ++i)
+        if (verdicts[i].cls == Class::Heavy && in.procs[i].cores_recent < kIdleCores && in.procs[i].age_s >= 1.0)
+            idle_heavy_.push_back(in.procs[i].key);
+    // For the pause (spec 9, level 3): each heavy tree's members that headroom demoted, by the
+    // tree's root; and every process this tick saw.
+    heavy_trees_.clear();
+    act_seen_.clear();
+    for (size_t i = 0; i < verdicts.size() && i < in.procs.size(); ++i) {
+        act_seen_.insert(in.procs[i].key);
+        const Verdict& x = verdicts[i];
+        if (x.cls != Class::Heavy || x.tree < 0 || static_cast<size_t>(x.tree) >= in.procs.size()) continue;
+        if (!actuator_.is_demoted(in.procs[i].key)) continue;
+        heavy_trees_[in.procs[static_cast<size_t>(x.tree)].key].push_back(in.procs[i].key);
+    }
+    // For the disk watch (spec 11.1): which of those trees wrote since the last act tick, by their
+    // members' counters. A member that exited takes its bytes with it, so a tree of short-lived
+    // writers is undercounted here; a launched tree's job counts them all.
+    std::unordered_map<Key, uint64_t, KeyHash> written;
+    for (const auto& [root, members] : heavy_trees_) {
+        uint64_t sum = 0;
+        for (const Key& k : members) {
+            const int at = table.find(k);
+            if (at >= 0) sum += table.procs[static_cast<size_t>(at)].io_write;
+        }
+        written[root] = sum;
+    }
+    heavy_writing_.clear();
+    const double since = now - heavy_written_at_;
+    for (const auto& [root, bytes] : written) {
+        const auto before = heavy_written_.find(root);
+        if (before != heavy_written_.end() && since > 0 && bytes > before->second &&
+            static_cast<double>(bytes - before->second) >= kWriterBytesPerSecond * since)
+            heavy_writing_.insert(root);
+    }
+    heavy_written_ = std::move(written);
+    heavy_written_at_ = now;
     if (!ui_on_) return;
     // What the tray's menu offers: the heavy trees, to spare one; and the busiest processes outside
     // the bucket, to put one in.
@@ -1042,6 +1730,307 @@ void Daemon::watch_guard(double now) {
     }
 }
 
+// Stage 2, once a snapshot: memory and free space are read, never under the lock (a volume that
+// has to spin up answers late); then each ladder is told, and what it says goes to the log with
+// its reason (invariant 8) and to the tray. While the governor is off nothing is judged (6.7).
+void Daemon::resources_tick(double now, DWORD fg_pid) {
+    // Commit, once a snapshot: GetPerformanceInfo counts every process and handle, too dear for every
+    // tick. Available memory is read at every tick, by memory_tick (D59).
+    const MemoryNow full = read_memory();
+    std::vector<VolumeNow> vols;
+    std::vector<std::wstring> watched;  // every root that is watched now, whether or not it could be read
+    if (!test_disk_.empty()) {
+        read_scripted_volumes(test_disk_, scripted_vols_);
+        vols = scripted_vols_;
+        for (const VolumeNow& v : vols) watched.push_back(v.root);
+    } else {
+        // cfg_ is written by this thread only, so reading it here needs no lock.
+        std::vector<std::wstring> paths;
+        wchar_t temp[MAX_PATH + 1] = {};
+        const DWORD n = GetTempPathW(MAX_PATH, temp);
+        if (n > 0 && n < MAX_PATH) paths.emplace_back(temp, n);
+        for (const std::wstring& root : watched_volumes(cfg_, paths)) {
+            watched.push_back(root);
+            const VolumeNow v = read_volume(root);
+            if (v.ok) vols.push_back(v);
+        }
+    }
+
+    std::lock_guard<std::mutex> g(mu_);
+    if (full.ok) {
+        snap_commit_used_ = full.commit_used;
+        snap_commit_limit_ = full.commit_limit;
+    }
+    // The watched volumes: one that is still watched keeps its watch, and with it its level.
+    std::vector<Volume> next;
+    for (const VolumeNow& v : vols) {
+        Volume vol;
+        for (Volume& old : volumes_)
+            if (iequals(old.root, v.root)) vol = old;
+        vol.root = v.root;
+        vol.now = v;
+        vol.unread = 0;
+        next.push_back(std::move(vol));
+    }
+    // A volume with no reading this time (finding 3 of the review of stage 2). Still watched: it
+    // stays as it was, with what was paused for it, for up to five readings, because one failed
+    // read must not lose that. No longer watched, or unread for that long: what was paused for it
+    // is resumed first, and only then is it dropped.
+    for (Volume& old : volumes_) {
+        if (std::any_of(next.begin(), next.end(), [&](const Volume& x) { return iequals(x.root, old.root); })) continue;
+        const bool still = std::any_of(watched.begin(), watched.end(), [&](const std::wstring& w) { return iequals(w, old.root); });
+        if (still && ++old.unread < 5) {
+            next.push_back(old);
+            continue;
+        }
+        release_volume(old, still ? "the volume has not answered for five readings: nothing stays paused for it (11.1)"
+                                  : "the volume is no longer watched: nothing stays paused for it (11.1)");
+    }
+    volumes_ = std::move(next);
+    fg_pid_ = fg_pid;
+    if (!test_hold_.empty()) {
+        // A test: the lock is held here for as long as the file says (at most 5 s), as it is while a
+        // large working set is trimmed. The pipe, the tray and the hotkeys wait for the same time.
+        std::string text;
+        std::wstring digits;
+        uint64_t ms = 0;
+        if (read_small_file(test_hold_, text)) {
+            for (const char ch : text)
+                if (ch >= '0' && ch <= '9') digits += static_cast<wchar_t>(ch);
+            if (parse_byte_count(digits, ms) && ms != 0) Sleep(static_cast<DWORD>(std::min<uint64_t>(ms, 5000)));
+        }
+    }
+    if (!enabled_) return;
+    // Not acting: nothing an earlier act tick knew may stand (finding 2 of the review of stage 2).
+    if (!acting() && (!heavy_trees_.empty() || !act_seen_.empty()))
+        stop_acting("headroom is not acting on other processes: the tree is no longer its to hold");
+
+    bool announce = false;
+    // A paused tree the user turns to is resumed: a suspension is a limit too (6.6). The main loop
+    // does it for a launched tree by its job; this is for a tree with no job, by the ledger.
+    if (fg_pid != 0) {
+        for (const FrozenRecord& z : freezer_.records()) {
+            if (z.proc.pid != fg_pid) continue;
+            freezer_.thaw(z.group, "its tree owns the foreground window (6.6)");
+            save();
+            announce = true;
+            break;
+        }
+    }
+    forget_thawed();
+    const std::vector<BucketTree> running = bucket_trees();
+    // Which bucket trees are writing: a launched tree by its job's count since the last tick, a
+    // tree with no job by the last act tick.
+    std::unordered_set<Key, KeyHash> writing = heavy_writing_;
+    const double since_usage = now - usage_prev_at_;
+    // And which launched trees were idle over the same interval, by their jobs' CPU time: the trim
+    // judges idleness once per snapshot, as idle_heavy_ is judged at the act tick, not over the
+    // moment since the last tick, which is nothing on a snapshot tick (the review of D59, 1).
+    idle_launched_.clear();
+    const std::vector<Trees::Usage> used = trees_.usage();
+    for (const Trees::Usage& u : used) {
+        const auto before = usage_prev_.find(u.root);
+        if (before == usage_prev_.end() || since_usage <= 0) continue;
+        if (u.written > before->second.written && static_cast<double>(u.written - before->second.written) >= kWriterBytesPerSecond * since_usage)
+            writing.insert(u.root);
+        if (static_cast<double>(u.cpu - before->second.cpu) <= kIdleCores * since_usage * 1e7) idle_launched_.push_back(u.root);
+    }
+    usage_prev_.clear();
+    for (const Trees::Usage& u : used) usage_prev_[u.root] = u;
+    usage_prev_at_ = now;
+    for (Volume& v : volumes_) {
+        if (v.unread != 0) continue;  // no reading this time: nothing to judge, and nothing is forgotten
+        v.watch.set(disk_settings(cfg_, v.now.total));
+        const DiskActions d = v.watch.tick(now, v.now.free);
+        v.last = d;
+        if (d.changed) {
+            log_event("disk_level", Line()
+                                        .s("volume", utf8(v.root))
+                                        .s("level", disk_level_name(d.level))
+                                        .u("free", v.now.free)
+                                        .u("warn_free", v.watch.settings().warn_free)
+                                        .u("critical_free", v.watch.settings().critical_free)
+                                        .s("why", d.why_level));
+            std::fprintf(stderr, "headroom daemon: %s %s: %.1f GiB free\n", utf8(v.root).c_str(), disk_level_name(d.level), gib_of(v.now.free));
+            announce = true;
+        }
+        if (d.warn) {
+            log_event("disk_warn", Line().s("volume", utf8(v.root)).s("level", disk_level_name(d.level)).u("free", v.now.free).s("why", d.why_warn));
+            announce = true;
+        }
+        // (e) At critical: every bucket tree that is writing and may be paused, the newest first;
+        // again every few seconds for writers that started since. Back above the warn line for a
+        // while: all of them resume.
+        if (d.pause_writers) {
+            for (int more = 0; more < 64; ++more) {
+                std::vector<BucketTree> writers;
+                for (const BucketTree& t : bucket_trees())
+                    if (writing.count(t.root) != 0) writers.push_back(t);
+                if (!pause_newest(writers, "disk_pause", d.why_pause, v.paused)) break;
+                announce = true;
+            }
+        }
+        if (d.resume_writers) {
+            release_volume(v, d.why_resume);
+        } else if (!d.writers_held && !v.paused.empty()) {
+            // A tree whose resume failed stayed on the list: it is tried again at every reading.
+            release_volume(v, "free space is above the warning line: a paused writer that could not be resumed before is tried again (11.1)");
+        }
+    }
+    if (announce) changed(true);
+}
+
+// D59: memory is read and the memory ladder ticks at every tick of the main loop (tick_ms, 500 ms
+// unless the config says otherwise), not with the 1 s snapshot, so that a pause is decided within a
+// tick or two of the reading that calls for it. Available memory is read fresh (GlobalMemoryStatusEx,
+// cheap); commit is the last snapshot's. The bucket is as the last act tick saw it: a tree with no
+// job that entered it since waits for the next snapshot (D59).
+void Daemon::memory_tick(double now, bool snapshot) {
+    MemoryNow mem;
+    mem.commit_used = snap_commit_used_;  // written only by this thread (resources_tick), so read without the lock
+    mem.commit_limit = snap_commit_limit_;
+    mem.ok = read_available(mem);
+    // The ladder's clock is the reading's own time, not the loop's start: on a snapshot tick it is
+    // read after the act tick and the resources tick, and stamping it with the loop's time made the
+    // intervals between readings alternate long and short, which skews the fall rule's rate
+    // (the final review of the blow, D2).
+    const double read_at = now_s();
+    if (!test_memory_.empty()) {
+        if (!have_scripted_mem_) scripted_mem_ = mem;  // the script may leave the physical total to the machine
+        if (read_scripted_memory(test_memory_, scripted_mem_)) have_scripted_mem_ = true;
+        if (have_scripted_mem_) mem = scripted_mem_;   // a file being rewritten: the last script stands
+    } else if (test_memory_shift_ != 0) {
+        shift_available(mem, test_memory_shift_);      // a test: the real reading, with less of it available
+    }
+    std::lock_guard<std::mutex> g(mu_);
+    mem_ = mem;
+    if (!enabled_ || !mem.ok) return;
+    bool announce = false;
+    forget_thawed();  // trees resumed or gone since: off the ladder's list before it counts (the review of D59, 5)
+    const std::vector<BucketTree> running = bucket_trees();
+    {
+        RamSettings wanted = ram_settings(cfg_, mem);
+        wanted.allow_kill = false;  // level 4's kill is not built: with it allowed in the config the ladder still only warns
+        ram_.set(wanted);
+        RamInputs in;
+        in.now = read_at;
+        in.available = mem.available;
+        in.commit_used = mem.commit_used;
+        in.commit_limit = mem.commit_limit;
+        // Only what could be paused counts as running; the listeners are read only under pressure,
+        // and once a snapshot, not at every tick under the lock (the review of D59, 7).
+        // Read again when the bucket's trees changed, by their keys, not their count (C5).
+        const bool same_trees = running.size() == pausable_seen_.size() &&
+                                std::equal(running.begin(), running.end(), pausable_seen_.begin(),
+                                           [](const BucketTree& x, const BucketTree& y) { return x.root == y.root; });
+        if (snapshot || !same_trees)
+            pausable_last_ = static_cast<int>(ram_last_.level) >= static_cast<int>(RamLevel::Squeeze) ? pausable(running)
+                                                                                                    : static_cast<int>(running.size());
+        pausable_seen_ = running;
+        in.running_trees = pausable_last_;
+        in.paused_trees = static_cast<int>(ladder_paused_.size());
+        const RamActions a = ram_.tick(in);
+        const RamLevel before = ram_last_.level;
+        ram_last_ = a;
+        if (a.changed) {
+            const RamSettings& rs = ram_.settings();
+            log_event("ram_level", Line()
+                                       .i("from", static_cast<int>(before))
+                                       .i("to", static_cast<int>(a.level))
+                                       .s("level", ram_level_name(a.level))
+                                       .b("gate", a.gate)
+                                       .u("available", mem.available)
+                                       .u("margin", rs.margin)
+                                       .u("commit_free", mem.commit_free())
+                                       .u("commit_headroom", rs.commit_headroom)
+                                       .s("why", a.why_level));
+            std::fprintf(stderr, "headroom daemon: memory %s: %.1f GiB available against a margin of %.1f\n", ram_level_name(a.level),
+                         gib_of(mem.available), gib_of(rs.margin));
+            announce = true;
+        }
+        if (a.warn) {
+            log_event("ram_warn", Line().s("level", ram_level_name(a.level)).u("available", mem.available).u("commit_free", mem.commit_free()).s("why", a.why_warn));
+            announce = true;
+        }
+        // (c) The squeeze, at level 2 and above: marked, journalled, then lowered; lifted when the
+        // level drops. While it lasts, trees and demotions that arrived since are squeezed too.
+        const bool want_squeeze = static_cast<int>(a.level) >= static_cast<int>(RamLevel::Squeeze);
+        if (want_squeeze && !squeezed_) {
+            squeezed_ = true;
+            const int lowered = squeeze_sync();
+            log_event("squeeze", Line().i("processes", lowered).s("level", ram_level_name(a.level)).s("why",
+                      "memory is short: the bucket's memory priority drops to very low (9, level 2)"));
+        } else if (!want_squeeze && squeezed_) {
+            const int back = trees_.lift_squeeze() + actuator_.lift_squeeze();
+            squeezed_ = false;
+            save();  // after the processes are back: until now the journal named the squeeze
+            log_event("unsqueeze", Line().i("processes", back).s("why",
+                      "memory is no longer short: the bucket's memory priority is back to what was set (9)"));
+        } else if (squeezed_ && snapshot && !acting()) {  // when acting, act_tick has just done it, this same snapshot (C5)
+            squeeze_more();  // new demotions come with the act tick; once a snapshot is enough (the review of D59, 7)
+        }
+        if (a.squeeze) trim_idle(now, a.why_squeeze);
+        // (d) Level 3: the newest tree that may be paused, then one more each time the ladder says;
+        // and the oldest paused one back once memory has stayed clear. Between snapshots only a
+        // launched tree, whose job and exemption are current: a tree with no job is as the last act
+        // tick saw it (foreground, audio, protect tags), so it waits for the next snapshot, at most
+        // one away (the review of D59, 4).
+        // A deferred pause still needs the shortage: level 3, and available memory still below the
+        // pause line at this snapshot. If memory came back meanwhile, nothing is paused.
+        const RamSettings& now_rs = ram_.settings();
+        // Short means below the pause line, or commit short: a commit-driven pause is deferred too
+        // (the review of the D59 fixes, C2). And a deferred pause keeps the ladder's spacing between pauses (C5).
+        const bool commit_short = mem.commit_limit != 0 && mem.commit_free() < now_rs.commit_headroom;
+        const bool still_short = static_cast<int>(a.level) >= static_cast<int>(RamLevel::Pause) &&
+                                 (static_cast<double>(mem.available) < static_cast<double>(now_rs.margin) * now_rs.pause_at || commit_short);
+        if (pause_pending_ && snapshot && !still_short) pause_pending_ = false;
+        const bool deferred_due = pause_pending_ && snapshot && now - last_ram_pause_ >= now_rs.pause_after_s;
+        if (a.pause_newest || deferred_due) {
+            std::vector<BucketTree> may = running;
+            if (!snapshot) may.erase(std::remove_if(may.begin(), may.end(), [](const BucketTree& t) { return !t.launched; }), may.end());
+            const bool paused = pause_newest(may, "ram_pause", a.why_pause[0] != '\0' ? a.why_pause : "memory is still short: the pause "
+                                                    "deferred to this snapshot (9, level 3; D59)", ladder_paused_);
+            if (paused) {
+                announce = true;
+                last_ram_pause_ = now;
+            }
+            pause_pending_ = !snapshot && !paused && may.size() < running.size() &&
+                             static_cast<int>(a.level) >= static_cast<int>(RamLevel::Pause);
+        }
+        if (a.resume_oldest && !ladder_paused_.empty()) {
+            ladder_resume_oldest(a.why_resume);
+            announce = true;
+        }
+        if (a.changed && static_cast<int>(a.level) < static_cast<int>(RamLevel::Pause)) pause_passed_over_.clear();
+    }
+    if (announce) changed(true);
+}
+
+// Resumes what a volume's watch paused. A tree that could not be resumed stays on the volume's
+// list, to be tried again; before, the list was cleared and such a tree was on no list at all.
+// Returns how many trees it resumed.
+int Daemon::release_volume(Volume& v, const char* why) {
+    int trees = 0, resumed = 0;
+    for (const Key& root : v.paused) {
+        if (!freezer_.is_frozen(root)) continue;
+        resumed += freezer_.thaw(root, why);
+        ++trees;
+    }
+    v.paused.erase(std::remove_if(v.paused.begin(), v.paused.end(), [&](const Key& k) { return !freezer_.is_frozen(k); }), v.paused.end());
+    if (trees != 0) {
+        save();
+        log_event("disk_resume", Line()
+                                     .s("volume", utf8(v.root))
+                                     .i("trees", trees)
+                                     .i("resumed", resumed)
+                                     .u("still_paused", v.paused.size())
+                                     .s("why", why));
+        std::fprintf(stderr, "headroom daemon: resumed %d tree(s) paused for %s\n", trees, utf8(v.root).c_str());
+        changed(true);
+    }
+    return trees;
+}
+
 UiState Daemon::ui_state() {
     UiState s;
     s.enabled = enabled_;
@@ -1058,6 +2047,8 @@ UiState Daemon::ui_state() {
         s.alert = "config refused, " + (at != std::string::npos ? cfg_error_.substr(at) : cfg_error_);
     }
     if (!journal_ok_) s.alert = "the journal cannot be written: nothing more is limited until it can";
+    if (now_s() < blow_said_until_ && journal_ok_) s.alert = blow_said_;  // the journal's alert wins (the review of the blow's wiring, 7)
+    if (const std::string short_of = resources_alert(); !short_of.empty()) s.alert += (s.alert.empty() ? "" : "; ") + short_of;
     for (const TreeRecord& t : trees_.records())
         s.launched.push_back(UiState::Item{
             t.root.pid, "launched tree " + std::to_string(t.root.pid) + (freezer_.is_frozen(t.root) ? " (paused)" : "")});
@@ -1074,8 +2065,204 @@ UiConfig Daemon::ui_config() const {
     c.up = cfg_.hotkey_up;
     c.down = cfg_.hotkey_down;
     c.toggle = cfg_.hotkey_toggle;
+    c.blow = cfg_.hotkey_blow;
+    c.blow_button = cfg_.blow_button;
+    c.blow_confirm = cfg_.blow_confirm;
     c.log_path = state_dir() + L"\\log.jsonl";
     return c;
+}
+
+// ---- the emergency blow (D52 to D55, D60, D61)
+
+// What a blow of the whole session would end at this moment, for the panel's line. Not under
+// mu_ but for a copy of the settings; it only reads.
+UiState::Blow Daemon::blow_look() {
+    BlowRules r;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        r.keep = cfg_.blow_keep;
+        r.own.push_back(me_);
+        if (guard_.dwProcessId != 0) r.own.push_back(guard_.dwProcessId);
+    }
+    UiState::Blow b;
+    Sensing s(3.0, 1.0);
+    Table table;
+    Inputs in;
+    if (!s.tick(now_s(), table, in)) return b;
+    const std::vector<Fate> plan = blow_plan(in.procs, r);
+    for (size_t i = 0; i < plan.size() && i < table.procs.size(); ++i)
+        if (plan[i] == Fate::End) {
+            ++b.would_end;
+            b.bytes += table.procs[i].commit;
+        }
+    return b;
+}
+
+// Fires the blow: inside `scope`, or on the whole session when `scope` is empty. Under mu_, so
+// that nothing else changes the ledger or the journal while it runs. The caller has decided that
+// it may (op_blow, the UI hook).
+BlowReport Daemon::fire_blow(const std::vector<Key>& scope, const std::string& by, int max_targets, AfterBlow* after) {
+    const bool session = scope.empty();
+    BlowRules rules;
+    rules.scope = scope;
+    if (session) rules.keep = cfg_.blow_keep;  // a tree named by hand has no exemption list
+    rules.own.push_back(me_);
+    if (guard_.dwProcessId != 0) rules.own.push_back(guard_.dwProcessId);
+    // The daemon's own console and every process that shares it stay: a daemon started in a
+    // terminal keeps the shell it was started from, and its console (the review of the blow, 16).
+    // Sized by what the call says it needs: past the buffer it fills nothing and returns the count
+    // (the review of the blow's wiring, 7).
+    std::vector<DWORD> shared(64);
+    DWORD sharing = GetConsoleProcessList(shared.data(), static_cast<DWORD>(shared.size()));
+    for (int tries = 0; sharing > shared.size() && tries < 4; ++tries) {
+        shared.resize(static_cast<size_t>(sharing) + 16);
+        sharing = GetConsoleProcessList(shared.data(), static_cast<DWORD>(shared.size()));
+    }
+    for (DWORD i = 0; i < sharing && i < shared.size(); ++i) rules.own.push_back(shared[i]);
+    BlowOptions o;
+    o.extent = session ? BlowExtent::Session : BlowExtent::Scoped;
+    o.max_targets = max_targets;
+    o.by = by;
+    o.persist = [this] { return save(); };
+    o.log = [](const char* e, Line l) { log_event(e, std::move(l)); };
+    const BlowReport r = blow_fire(rules, o, freezer_);
+    char line[200];
+    if (!r.refused.empty() && !r.fired) {
+        std::snprintf(line, sizeof(line), "the emergency blow did nothing: %s", r.refused.c_str());
+    } else {
+        std::snprintf(line, sizeof(line), "the emergency blow ended %d program(s), %.1f GiB back%s", r.ended,
+                      static_cast<double>(r.bytes) / (1024.0 * 1024.0 * 1024.0), r.could_not != 0 ? "; some could not be ended" : "");
+    }
+    blow_said_ = line;
+    blow_said_until_ = now_s() + 60;
+    if (session && r.fired && after != nullptr) {
+        // WSL's machine runs in another session, so it is a step of its own (F37): asked to shut down,
+        // through the desktop shell, as the user. Then whatever the user listed to be started again.
+        // The caller runs both once it has let go of mu_ (run_after_blow).
+        after->wsl = cfg_.blow_wsl;
+        after->restart = cfg_.blow_restart;
+    }
+    changed(true);
+    return r;
+}
+
+// Is the process in this daemon's session? False when that cannot be read (it may have exited).
+static bool same_session(DWORD pid) {
+    DWORD theirs = 0, mine = 0;
+    return ProcessIdToSessionId(pid, &theirs) && ProcessIdToSessionId(GetCurrentProcessId(), &mine) && theirs == mine;
+}
+
+// The pipe's form: `headroom blow --fire --only-under PID --daemon` (scoped) and `headroom blow
+// --fire --yes` (the whole session: it opens the panel and fires nothing). Under mu_; D45's check
+// has already been made.
+std::string Daemon::op_blow(const Flat& f, DWORD client) {
+    const auto refuse = [&](const std::string& why) {
+        log_event("blow_refused", Line().u("client", client).s("why", why));
+        return Line().b("ok", false).s("error", why).str();
+    };
+    std::vector<Key> scope;
+    const std::string list = f.str("scope");
+    for (size_t at = 0; at < list.size();) {
+        const size_t comma = list.find(',', at);
+        const std::string one = list.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+        at = comma == std::string::npos ? list.size() : comma + 1;
+        char* end = nullptr;
+        const unsigned long pid = std::strtoul(one.c_str(), &end, 10);
+        if (one.empty() || end == nullptr || *end != '\0' || pid == 0) return refuse("the scope is not a list of process ids");
+        const HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+        if (h == nullptr) return refuse("process " + one + " cannot be opened");
+        scope.push_back(Key{static_cast<DWORD>(pid), created_of(h)});
+        CloseHandle(h);
+    }
+    if (scope.empty()) {
+        // The whole session is never fired from the command line (the review of the blow's wiring, 2):
+        // no look at the caller's ancestry can tell an agent from the user, so `headroom blow
+        // --fire --yes` only opens the panel at its question, and a human clicks BLOW NOW. Opening it
+        // is harmless on any daemon, so a test's daemon walks every gate here too; the refusal off
+        // the default pipe is at the fire itself, in fire_by_hand (the review of the wiring's fixes, E3).
+        if (!f.boolean("confirm")) return refuse("the blow of the whole session needs its confirmation (--yes)");
+        if (!same_session(client))
+            return refuse("the caller is not in this daemon's session: the emergency blow's panel opens only for the user at this desktop");
+        if (!cfg_.blow_button) return refuse("the EMERGENCY BLOW button is turned off ([blow] button = false): there is no panel to open");
+        if (!ui_on_ || !ui_.tray_shown())
+            return refuse("this daemon has no tray, so there is no panel to open: the emergency blow is fired from the panel, by hand");
+        std::vector<Rule> rules = cfg_.rules;
+        rules.push_back(Rule{"claude code session", Rule::Kind::AncestorPath, L"*\\claude-code\\*\\claude.exe"});
+        if (under_harness(client, rules))
+            return refuse("the caller runs under a coding-harness session: an agent never opens the emergency blow");
+        ui_.show_blow_panel();
+        log_event("blow_panel", Line().u("client", client).s("why",
+                  "headroom blow --fire --yes: the panel opens at its question, and only pressing and holding BLOW NOW fires it (D61)"));
+        return Line().b("ok", true).b("panel", true).str();
+    }
+    // The scoped form ends trees with the daemon's own rights: only for a client in this session
+    // whose token is at least as trusted as the daemon's. An unelevated client ends its own trees
+    // itself, in-process (the review of the blow's wiring, 6). A client that has exited is refused.
+    if (!same_session(client))
+        return refuse("the caller is not in this daemon's session: the daemon ends trees only for the user at this desktop");
+    DWORD theirs = 0, mine = 0;
+    const HANDLE caller = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, client);
+    const bool read = caller != nullptr && process_integrity(caller, theirs) && process_integrity(GetCurrentProcess(), mine);
+    if (caller != nullptr) CloseHandle(caller);
+    if (!read) return refuse("the caller's integrity level cannot be read (it may have exited)");
+    if (theirs < mine)
+        return refuse("the caller runs with less integrity than the daemon: it ends its own trees itself, with `headroom blow "
+                      "--fire --only-under PID` and no --daemon");
+    const std::string why = blow_roots_refused(scope, {client, me_});
+    if (!why.empty()) return refuse(why);
+    const int max = static_cast<int>(std::clamp<long long>(f.has("max") ? f.i64("max") : 64, 1, 5000));
+    const BlowReport r = fire_blow(scope, "headroom blow --fire --only-under --daemon", max);
+    return Line()
+        .b("ok", true)
+        .b("fired", r.fired)
+        .i("targets", r.targets)
+        .i("ended", r.ended)
+        .i("suspended_first", r.suspended_first)
+        .i("critical", r.critical)
+        .i("could_not", r.could_not)
+        .i("passes", r.passes)
+        .u("bytes", r.bytes)
+        .i("ms", static_cast<long long>(r.seconds * 1000.0))
+        .s("stopped", r.refused)
+        .str();
+}
+
+// The emergency blow by the user's own hands, the whole session: the panel's button after its
+// question, or the hotkey's second press (D53). Takes mu_; what follows a fired blow comes back in
+// `after`, for the caller to run once the lock is let go (the review of the blow's wiring, 5).
+void Daemon::fire_by_hand(const char* how, AfterBlow& after) {
+    std::lock_guard<std::mutex> g(mu_);
+    // stopping_ is set only after the UI thread has been joined; g_stop is set at once by Quit,
+    // --stop and Ctrl+C, so a click queued before them does not fire (the review of the wiring's fixes, B3).
+    if (stopping_ || g_stop.load()) {
+        log_event("blow_refused", Line().s("by", how).s("why", "the daemon is stopping"));
+        return;
+    }
+    if (!on_default_pipe()) {
+        // A test's daemon never ends a session: it fires only inside a scope, which the UI never gives.
+        const char* why = "a daemon that is not on the default pipe fires only inside a scope: a test's daemon never ends a session";
+        log_event("blow_refused", Line().s("by", how).s("why", why));
+        blow_said_ = "the emergency blow was refused: this is a test's daemon";
+        blow_said_until_ = now_s() + 30;
+        changed(true);
+        return;
+    }
+    // The config in force decides, whatever the UI thread last heard (the review of the blow's wiring, 1 and 4):
+    // no key bound, no blow by key; the button turned off, no blow by the panel.
+    const bool by_key = std::strstr(how, "hotkey") != nullptr;
+    Hotkey bound;
+    if (by_key ? !(parse_hotkey(cfg_.hotkey_blow, bound) && bound.vk != 0) : !cfg_.blow_button) {
+        log_event("blow_refused", Line().s("by", how).s("why", by_key ? "no blow key is bound in the config in force"
+                                                                      : "the EMERGENCY BLOW button is turned off in the config in force"));
+        return;
+    }
+    if (now_s() < blow_quiet_until_) {
+        // A press queued while the last blow ran, or made just after it, is not a second blow.
+        log_event("blow_refused", Line().s("by", how).s("why", "a blow fired less than 10 s ago"));
+        return;
+    }
+    const BlowReport r = fire_blow({}, how, 0, &after);
+    if (r.fired) blow_quiet_until_ = now_s() + 10;
 }
 
 // Not under mu_. The tray and the hotkeys are the user's own hands on the governor, so D45's
@@ -1111,6 +2298,29 @@ void Daemon::start_ui() {
     };
     h.config_file = [] { return ensure_config_file(); };
     h.log = [](const char* event, const std::string& detail) { log_event(event, Line().s("detail", detail)); };
+    // The emergency blow, by the user's own hands: the panel's button after its one confirmation,
+    // or the hotkey's second press (D53). The whole session; the UI has already asked.
+    h.blow = [this](const char* how) {
+        AfterBlow after;
+        fire_by_hand(how, after);
+        // WSL and the restart list after the lock is let go, and off this UI thread (the review of the blow's wiring, 5).
+        // Tracked, not detached: the exit waits for it (D4). Only this UI thread starts it, and the exit
+        // looks at it only after the UI thread is joined.
+        if (after.empty()) return;
+        if (after_thread_.joinable()) {
+            if (!after_state_->done.load()) {
+                log_event("blow_after_skipped", Line().s("why", "the last blow's steps after it are still running"));
+                return;
+            }
+            after_thread_.join();
+        }
+        auto st = std::make_shared<AfterState>();
+        st->done.store(false);
+        after_state_ = st;
+        after_steps_ = (after.wsl ? 1 : 0) + static_cast<int>(after.restart.size());
+        after_thread_ = std::thread([st, after] { run_after_blow(after, st->step, st->done); });  // holds st, not the daemon
+    };
+    h.blow_look = [this] { return blow_look(); };
     UiConfig c;
     {
         std::lock_guard<std::mutex> g(mu_);
@@ -1134,6 +2344,41 @@ int Daemon::run() {
     full_ = topo_.all;
     const std::vector<FrozenRecord> stuck = recover(full_);
     if (o_.raise) SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);  // §13.1
+
+    // Scripted sensors, for quiet tests of the two ladders: a file stands in for the machine's
+    // memory counters, or for its volumes' free space. And a shift, for the test under real
+    // pressure (tests/pressure.ps1): a number of bytes taken off the real available reading, so
+    // that a small eater crosses the ladder's lines while the machine itself stays roomy. A
+    // scripted memory file wins over the shift. Never for the daemon on the default pipe, which
+    // is the one the user runs.
+    if (!on_default_pipe()) {
+        test_memory_ = env_text(L"HEADROOM_TEST_MEMORY");
+        test_disk_ = env_text(L"HEADROOM_TEST_DISK");
+        test_foreground_ = env_text(L"HEADROOM_TEST_FOREGROUND");  // a file with the PID that "owns the foreground window"
+        test_hold_ = env_text(L"HEADROOM_TEST_TICK_HOLD");         // a file with milliseconds to hold the lock at each reading
+        const std::wstring shift = env_text(L"HEADROOM_TEST_MEMORY_SHIFT");
+        if (!shift.empty() && !parse_byte_count(shift, test_memory_shift_)) {
+            test_memory_shift_ = 0;
+            std::fprintf(stderr, "headroom daemon: HEADROOM_TEST_MEMORY_SHIFT is not a number of bytes; it is ignored\n");
+        }
+        // Every knob in use is said, on the console and in the log: a daemon that reads its
+        // foreground from a file or holds its own lock must not look like an ordinary one
+        // (problem 4 of the review of stage 2's fixes: two of them were announced nowhere).
+        if (!test_memory_.empty() || !test_disk_.empty() || test_memory_shift_ != 0 || !test_foreground_.empty() || !test_hold_.empty()) {
+            std::fprintf(stderr,
+                         "headroom daemon: SCRIPTED SENSORS (a test): memory from \"%s\", free space from \"%s\", %llu bytes taken off "
+                         "the available memory, the foreground from \"%s\", a hold on the lock from \"%s\"\n",
+                         utf8(test_memory_).c_str(), utf8(test_disk_).c_str(), static_cast<unsigned long long>(test_memory_shift_),
+                         utf8(test_foreground_).c_str(), utf8(test_hold_).c_str());
+            log_event("scripted_sensors", Line()
+                                              .s("memory", utf8(test_memory_))
+                                              .s("disk", utf8(test_disk_))
+                                              .u("memory_shift", test_memory_shift_)
+                                              .s("foreground", utf8(test_foreground_))
+                                              .s("tick_hold", utf8(test_hold_))
+                                              .s("why", "a HEADROOM_TEST_ variable is set and this daemon is not on the default pipe: a test"));
+        }
+    }
 
     // The settings: the config file over the defaults; then what the last run left of the knob
     // and the on/off state, which the user sets while it runs and the config only starts.
@@ -1263,7 +2508,24 @@ int Daemon::run() {
             stop_why = "--seconds " + std::to_string(static_cast<long long>(o_.seconds)) + " elapsed";
             break;
         }
-        const Focus fc = read_focus();
+        Focus fc = read_focus();
+        if (!test_foreground_.empty()) {
+            // A test's foreground: the PID in the file is the process that "owns the foreground
+            // window"; an empty or missing file means none. The real foreground is not used then.
+            std::string text;
+            std::wstring digits;
+            uint64_t named = 0;
+            fc.fg_pid = 0;
+            if (read_small_file(test_foreground_, text)) {
+                for (const char ch : text) {
+                    if (ch >= '0' && ch <= '9')
+                        digits += static_cast<wchar_t>(ch);
+                    else if (!digits.empty())
+                        break;
+                }
+                if (parse_byte_count(digits, named)) fc.fg_pid = static_cast<DWORD>(named);
+            }
+        }
         const bool lk = lock.update(fc);
         if (audio_ok && tick % 2 == 0) audio.active_pids(audio_pids);
         int tick_ms = 500;
@@ -1304,12 +2566,17 @@ int Daemon::run() {
                 changed();
             }
         }
+        bool snapped = false;
         if (now >= next_snapshot) {
             next_snapshot = now + cfg_.snapshot_ms / 1000.0;
             reload_config();
             if (acting() && governing) act_tick(now, fc, lk, audio_pids);
+            resources_tick(now, lk ? 0 : fc.fg_pid);
+            snapped = true;
         }
+        memory_tick(now, snapped);  // every tick, not every snapshot: a pause decided within a tick or two (D59)
         watch_guard(now);
+        server.unstick(2000);  // a client that stopped mid-call (suspended, say) does not hold the pipe for good
         for (int slept = 0; slept < tick_ms && !g_stop.load(); slept += 50) Sleep(50);
     }
 
@@ -1320,6 +2587,18 @@ int Daemon::run() {
         ui_on_ = false;
     }
     ui_.stop();
+    // What follows a fired blow (WSL, the restart list) gets 5 s to finish; what is left is cut, and
+    // said (the review of the wiring's fixes, D4). The UI thread that starts it has been joined above.
+    if (after_thread_.joinable()) {
+        for (int waited = 0; waited < 50 && !after_state_->done.load(); ++waited) Sleep(100);
+        if (after_state_->done.load()) {
+            after_thread_.join();
+        } else {
+            log_event("blow_after_cut", Line().i("step", after_state_->step.load()).i("steps", after_steps_).s("why",
+                      "the daemon is leaving: the steps after the blow were cut after waiting 5 s"));
+            after_thread_.detach();  // the process ends; it cannot be joined while Explorer hangs
+        }
+    }
     {
         std::lock_guard<std::mutex> g(mu_);
         if (!stop_why_.empty()) stop_why = stop_why_;

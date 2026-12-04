@@ -31,7 +31,11 @@ void link(Table& t) {
         const auto it = t.by_pid.find(p.ppid);
         if (it == t.by_pid.end()) continue;  // the parent has exited
         Proc& q = t.procs[static_cast<size_t>(it->second)];
-        if (q.key.created > p.key.created) continue;  // a younger process holds that PID now
+        // A younger process holds that PID now. One created at the very same instant is no parent
+        // either: a process has to run before it can start another, and creation times are fine
+        // enough to show it (F27). Strict, so that a recycled PID is never taken for a parent, even
+        // at the clock's edge (the review of the blow's engine, 2).
+        if (q.key.created >= p.key.created) continue;
         p.parent = it->second;
         q.children.push_back(static_cast<int>(i));
     }
@@ -132,9 +136,11 @@ void selftest_snapshot(Checks& c) {
     add(11, 10, 200);  // 1: its child
     add(12, 10, 50);   // 2: names PID 10, which started after it: recycled
     add(13, 99, 300);  // 3: names a PID that has exited
+    add(14, 10, 100);  // 4: names PID 10, which was created at the very same instant: no parent of it
     link(t);
     check(c, t.procs[1].parent == 0 && t.procs[0].children.size() == 1, "snapshot: a parent that started first is linked");
     check(c, t.procs[2].parent == -1, "snapshot: a parent PID now held by a younger process is not linked");
+    check(c, t.procs[4].parent == -1, "snapshot: nor one created at the same instant as its would-be child: a parent runs before it starts anything");
     check(c, t.procs[3].parent == -1, "snapshot: a parent that has exited is not linked");
     check(c, t.find(Key{11, 200}) == 1 && t.find(Key{11, 999}) == -1, "snapshot: lookup by PID and creation time");
 

@@ -3,8 +3,8 @@
 1 RT_MANIFEST "headroom.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,7,0
- PRODUCTVERSION 0,1,7,0
+ FILEVERSION 0,1,11,0
+ PRODUCTVERSION 0,1,11,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -17,12 +17,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Bo Chen"
       VALUE "FileDescription", "headroom - a foreground-first resource governor"
-      VALUE "FileVersion", "0.1.7"
+      VALUE "FileVersion", "0.1.11"
       VALUE "InternalName", "headroom"
       VALUE "LegalCopyright", "(c) 2026 Bo Chen"
       VALUE "OriginalFilename", "headroom.exe"
       VALUE "ProductName", "headroom"
-      VALUE "ProductVersion", "0.1.7"
+      VALUE "ProductVersion", "0.1.11"
     END
   END
   BLOCK "VarFileInfo"

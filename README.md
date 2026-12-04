@@ -8,10 +8,12 @@ Free, open source, MIT. One small native program with verbs: no driver, no servi
 no third-party code. Until the first packaged release, which comes with version 0.2.0, it is built from source
 with `build.bat`.
 
-> **Status: 0.1.7, a preview.** Stage 1, the CPU core, is built and its acceptance list is met on the machine it
-> was developed on. Stage 2 (memory and disk space) and the emergency blow are in progress. **By default it
-> governs only what `headroom run` starts**; demoting what it did not start (`act`), and starting at logon, are
-> each yours to turn on.
+> **Status: 0.1.11, a preview.** Stage 1, the CPU core, is built and its acceptance list is met on the machine it
+> was developed on. Stage 2, memory and disk space, is built: its disk item is met, and its memory item is not met
+> yet (8.0 s where 5 s is allowed; the ladder has been changed since and is to be measured again). The emergency
+> blow is built, and fires only when a person presses and holds BLOW NOW in the tray panel for a second.
+> **By default it governs only what `headroom run` starts**; demoting what it did not start (`act`), and starting
+> at logon, are each yours to turn on.
 
 ![The tray icons at each state, the flyout and the panel](docs/img/ui-preview.png)
 
@@ -41,6 +43,11 @@ demoted process by process. And it only ever lowers: nobody is raised to make th
 - **`act`** (off by default). The classifier demotes what it calls heavy: the tool processes of coding-agent
   sessions, matched by path rules, and any background tree that sustains a heavy load no rule names. Never the
   sessions themselves, the foreground, programs playing audio, the desktop's own processes or protected ones.
+- **Memory and disk space.** A margin of available memory (by default the larger of 4 GiB and 12.5% of RAM) is
+  kept clear of the bucket. As memory falls into it, a ladder holds new `headroom run` commands, trims the
+  bucket's idle memory, then pauses the bucket's newest trees, and resumes them, one at a time, once memory is
+  back. Below a volume's critical line (5 GiB free by default) the bucket's writers are paused until the space
+  is back above the warning line (15 GiB). Neither ever deletes anything or acts outside the bucket.
 - **Undo.** Every change is written to a journal first, and a separate guard process holds what it needs to
   undo it. If the daemon dies, the guard lifts every limit and restores every original setting. Off, and a clean
   exit, restore everything too.
@@ -58,17 +65,27 @@ One red control for a machine that has slowed to a crawl when a reboot would tak
 your session at once and leaves the desktop standing, along with the programs on your keep list. Unsaved work in
 what it ends is lost; that is its price. It is never automatic.
 
-What is built and tested in 0.1.7:
+It fires only by hand. Click the tray icon, click EMERGENCY BLOW, then press BLOW NOW, hold it for a second and
+let go on it. While it is held a darker red fills the button from the left, and when the second is up it reads
+LET GO TO BLOW. The press must come from a real pointing device: a click, a double-click, a posted or sent
+message, a synthesized key or a script fires nothing. The blow's hotkey (unbound until you bind one) and
+`headroom blow --fire --yes` only open the question; a person answers it.
+
+![BLOW NOW held: the fill at 60% of the second, and full](docs/guide/img/panel-hold.png)
+
+What is built and tested in 0.1.11:
 
 - **The plan and its preview.** `headroom blow --list` shows what the blow would end right now and what would
   survive, with the memory it would give back. It ends nothing.
-- **The panel**, opened from the tray icon, with its one confirmation (`headroom ui --demo 60` shows the icon and
-  the panel on their own; there the button only prints).
-- **The engine**, on request, for one process tree: `headroom blow --fire --only-under PID` ends that tree, whole,
-  and nothing else. Every target is suspended first under the journal, then ended, in passes until none is left.
+- **The panel and the hold**, opened from the tray icon. Every way to fire it but the hold is refused by a test
+  script; the hold itself, which no script can make, was tried by hand in `headroom ui --demo 60`, which shows the
+  icon and the panel on their own and whose button ends nothing.
+- **The engine.** In a blow fired by the daemon, every target is suspended first under the journal, then ended,
+  in passes until none is left. `headroom blow --fire --only-under PID` ends one tree, whole, and nothing else.
 
-What is not: **the button that ends the whole session is not wired up yet.** That, a CLI form for the whole
-session, the WSL step and the smaller controls (end one tree from a list, shut down WSL alone) are stage 2b.
+Not tested yet: a real blow of the whole session, and its WSL step. Not built yet: ending launched trees through
+their jobs, a bounded wait and a fallback for the WSL step, and the smaller controls (end one tree from a list,
+shut down WSL alone).
 
 ## Safety: what it changes on your machine
 
@@ -76,9 +93,11 @@ It is a governor, so it changes other programs. Read this before you run it.
 
 - It **lowers** the CPU priority class, I/O priority and memory priority of processes in the bucket, and limits
   the cores they may use (job objects, or per process with `act`). It never raises anyone.
-- It **can suspend** a tree, when you ask (`headroom pause`, `headroom pause PID`). Each suspension is written to
-  the journal first, and the guard resumes it if the daemon dies.
-- It **ends processes** only when you fire the blow on a tree. There is no automatic kill.
+- It **can suspend** a tree: when you ask (`headroom pause PID`), and, when memory or disk space runs short, the
+  bucket's trees, whose idle memory it may also trim. Each suspension is written to the journal first, and the
+  guard resumes it if the daemon dies.
+- It **ends processes** only when you fire the blow: on one tree from the command line, or on your whole session
+  by a press and hold in the tray panel. There is no automatic kill.
 - By default it acts only on what `headroom run` starts. `act` is a switch in the config or `headroom daemon
   --act`; the logon task exists only after `headroom autostart on`.
 - It has run on one machine only, a desktop with UAC turned off. Running with UAC on, other CPUs (hybrid P- and
@@ -115,11 +134,21 @@ claims ledger, [`docs/CLAIMS.md`](docs/CLAIMS.md), with its conditions in full.
 - **Its own cost** (F36). With everything on (the classifier once a second over 448 processes, the tray, the
   pipe), the daemon used 0.70% of one core over 60 s, which is 0.044% of the machine, with 4.8 MB of private
   memory. The guard: no measurable CPU and 1.6 MB.
+- **Memory under a real eater** (F42). A test daemon saw 9.0 GiB available against a margin of 7.96 GiB, and a
+  6 GiB eater under `headroom run` was gated, squeezed, paused and trimmed (6.00 GiB of working set to 0); none
+  of the 406 other processes showed a change of the kind Headroom makes. But the reading stayed below half the
+  margin for 8.0 s, against the 5 s the acceptance list allows. The ladder has been changed since (D59: memory is
+  read at every tick, and a fast fall pauses at once); the change passes its scripted tests and has not yet been
+  measured under real pressure.
+- **Disk space** (F43). On a 1 GiB test volume with the lines at 300 and 150 MiB, a filler under `headroom run`
+  writing 20 MB/s was suspended at 147.2 MiB free, the free space did not move for 8 s, and the filler went on 5 s
+  after space was freed. None of the 410 other processes showed a change of the kind Headroom makes.
 - **The blow's engine** (F39). A stand-in tree of 215 processes that started five more every second was ended in
   one pass, 131 ms inside the engine and 227 ms for the command, while a control tree beside it ran on.
-- `headroom selftest` runs 179 checks across every module, starting and ending a few small processes of its own.
+- `headroom selftest` runs 246 checks across every module, starting and ending a few small processes of its own.
 
-Not measured yet: anything of stage 2 under real memory or disk pressure, and the blow on a whole session.
+Not measured yet: the memory ladder since its change, and a faster eater (the falsifier's case); a writer in a
+tree with no job, and a real volume; and the blow on a whole session.
 
 ## Building from source
 
@@ -136,32 +165,41 @@ build.bat clean
 `headroom.exe` is the command line. `headroomw.exe` is the same program linked without a console window, which is
 what the logon task starts. Run `headroom selftest` after a build.
 
+The guide, for users, administrators and developers, is in [`docs/guide/`](docs/guide/), written in Markdown.
+`python docs/guide/build.py` typesets it as a PDF (pandoc and XeLaTeX; on Windows through WSL). From 0.2.0 the PDF
+is a release asset.
+
 ## Commands
 
 ```
 headroom run -- <command> [args]  run a command demoted: Below Normal CPU, low I/O and memory
                                   priority, inherited by everything it starts; exit code passes through.
                                   With a daemon running it also gets its own tree job under the fence
-headroom daemon                   the governor: tree jobs, the fence, away mode, the tray and hotkeys,
-                                  the journal and the guard; Ctrl+C or `daemon --stop` restores everything
+headroom daemon                   the governor: tree jobs, the fence, away mode, the memory ladder and
+                                  the disk watch, the tray and hotkeys, the journal and the guard;
+                                  Ctrl+C or `daemon --stop` restores everything
 headroom daemon --act             also demote, per process, what the classifier calls heavy
                                   (the same as `act = true` in the config)
 headroom autostart on|off|status  start the daemon at your logon (a scheduled task; only this creates it)
-headroom status [--json]          on or off, the level, the fence, away, the trees
+headroom status [--json]          on or off, the level, the fence, away, memory, the trees
 headroom level 0..4 | up | down   the knob: physical cores kept away from the bucket
 headroom toggle | pause | resume  the governor off and on; off lifts every limit
 headroom pause PID | resume PID   suspend a tree `headroom run` started, and let it go on
 headroom tag PID|NAME heavy|protect|neutral [--remember]
                                   put a program in the bucket, or keep it out, by hand
 headroom config [--init|--check]  the settings in force; write or validate headroom.toml
-headroom ui --preview FILE.png    draw the tray icons and the flyout; --check-hotkeys tries the hotkeys
+headroom ui --preview FILE.png    draw the tray icons, the flyout and the panel (at its question, and
+                                  held); --check-hotkeys tries the hotkeys
 headroom ui --demo 60             the tray icon and its panel by themselves, to look at and click:
                                   the EMERGENCY BLOW button ends nothing there, it only prints
 headroom blow --list              what the emergency blow would end right now, and what would survive
+headroom blow --fire --yes        open the panel at its question: only pressing and holding BLOW NOW
+                                  for a second fires it
 headroom blow --fire --only-under PID   end that tree, whole, and nothing else
 headroom log [--follow]           every action and refusal, with its reason
 headroom why <pid|image>          what was done to one process, and why
 headroom observe --seconds 60     what headroom would do on this machine, live; changes nothing
+                                  (with the built-in settings: it does not read headroom.toml)
 headroom selftest                 every module's checks
 headroom --help                   every verb, and which stage builds it
 headroom --about                  self-description as one JSON line
@@ -180,8 +218,8 @@ list and a falsifier: a result that means the design is wrong, at which point th
 tuned around. [`spikes/`](spikes/) holds the experiments and their protocols.
 
 The documents cite the author's working records: a lab notebook, the raw output of every run, notes on the
-development machine, code reviews and a list of questions for the owner. Those are not published; the citations
-are kept so that each number can be traced to the run that gave it.
+development machine and on stage 2, code reviews and a list of questions for the owner. Those are not published;
+the citations are kept so that each number can be traced to the run that gave it.
 
 ## How it was built
 
@@ -194,11 +232,11 @@ made the calls, and gave the go-ahead for every test that loads the machine.
 
 ## Roadmap
 
-- **Stage 2, 0.2.0: memory and disk space.** A watermark on available RAM and commit drives a ladder for the
-  bucket: hold new launches, trim its memory, pause its newest tree. A watchdog pauses the bucket's writers
-  before a volume fills. Kill stays off. The first packaged release comes with this version.
-- **Stage 2b: the emergency blow**, wired to the panel and a hotkey for the whole session, with a WSL step and
-  smaller controls.
+- **0.2.0: stage 2 finished, and the first packaged release.** Stage 2 (memory and disk space) is built; 0.2.0
+  waits for its memory item to be met under real pressure (D59). If it cannot be met, a per-tree commit cap
+  becomes the default for launched trees, as the stage's falsifier says. Kill stays off.
+- **Stage 2b: the rest of the emergency blow.** Launched trees ended through their jobs, a bounded wait and a
+  fallback for the WSL step, the two smaller controls, and one real blow, fired by the owner.
 - **Stage 3: the VRAM gate and agent-facing admission.** A GPU job that would not fit is queued or refused, and
   `headroom status --json` and an MCP server tell agents how much headroom there is before they fan out.
 - **Stage 4, optional:** closed-loop level adjustment, per-app profiles.

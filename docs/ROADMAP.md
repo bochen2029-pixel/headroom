@@ -141,9 +141,33 @@ safe with four changes, passed to the helper. Its memory phase could not run tha
 code: a desktop program of the operator's own held 28 GiB and commit stood at 77% (F40), and the script's
 guard refuses above 75%. The disk phase does not depend on that.
 
+**Merged, 2026-12-03 00:50, as 0.1.8.** The helper fixed findings 2 to 9; a second independent
+reader checked the fixes (the review of stage 2's fixes: five closed, three partly, and
+four new problems), and the main session fixed those four, each with a check seen to fail first, and made
+the audit's changes to `tests/pressure.ps1`. On the merged tree: selftest 225 checks, `tests/ladder.ps1`
+119, `pressure.ps1 -Rehearse` 14, and the rest of the quiet suite, all passing. What is known to be left is
+in D58. The three items below are still open: they need the eater and the filler, under the owner's
+go-ahead of 2026-12-02.
+
+- [ ] Tests that are not about the ladder give their daemon scripted, roomy readings: a quiet test's daemon
+      reads the machine's real memory, and on a short machine its own ladder holds the test's commands
+      (it happened: F41)
+
 - [ ] A memory eater in the bucket cannot hold available RAM below half the margin for more than 5 s
-- [ ] Ladder transitions are logged with reasons; nothing outside the bucket is trimmed, paused or killed
-- [ ] A disk filler in the bucket is paused at the critical line and resumed after space is freed
+      (**measured 2026-12-03 and NOT met: 8.0 s.** `tests/pressure.ps1 -Only memory`, a 6 GiB eater under a
+      test daemon that saw 9 GiB: the ladder gated at 7.76 GiB, squeezed at 5.89, and paused and trimmed the
+      eater, 6.00 GiB of working set to 0. But the pause came 5.0 s after the line was crossed (a 3 s hold
+      plus up to two 1 s snapshots), the trim took 0.6 s, and the pages took 2.3 s to come back: F42. The
+      margin was restored, so this is not the falsifier as run; the same arithmetic says an eater twice as
+      fast would reach zero before the pause. Next: D59)
+- [x] Ladder transitions are logged with reasons; nothing outside the bucket is trimmed, paused or killed
+      (2026-12-03, both real runs: every level and action in the log with its reason; the one tree paused
+      was the test's own; of the 406 to 410 other processes compared before, during and after, none showed
+      a change of the kind headroom makes; F42, F43)
+- [x] A disk filler in the bucket is paused at the critical line and resumed after space is freed
+      (2026-12-03, `tests/pressure.ps1 -Only disk`, on a 1 GiB virtual disk made for it: warn logged at
+      287 MiB free, the filler suspended at 147.2 MiB (the line is 150), free space unmoved for 8 s, resumed
+      5 s after the ballast was deleted and writing again; the disk detached and deleted; F43)
 
 The disk test runs against a small test volume, never by filling C: (see
 [`tests/README.md`](../tests/README.md)).
@@ -168,9 +192,16 @@ its price.
       marks critical; three interlocks keep a scoped blow inside its scope. And `headroom blow
       --fire --only-under PID`, which ends one tree from the command line with no daemon
       (2026-12-02, 0.1.5; selftest on two trees of its own; `tests/blow.ps1`)
-- [ ] Firing from the daemon: the whole session; launched trees through their jobs; the daemon
-      lets go of its console first; the flyout says how many went and how much memory came back
-- [ ] The WSL step: `wsl --shutdown`, with a bounded wait and a fallback (F37)
+- [x] The engine reworked after a second review (the review of the blow's engine, D60): one handle per target, held
+      from first sight to the end, so nothing it suspended can become unreachable; the limit over every pass;
+      orphans kept apart; a parent strictly older than its child (2026-12-03, 0.1.9)
+- [x] Firing from the daemon (D61, 0.1.10): the whole session, only by pressing and holding the
+      panel's BLOW NOW for a second, by hand; the daemon's console and what shares it are kept, rather than let go; the
+      flyout says how many went and how much memory came back
+- [ ] Launched trees ended through their jobs (today each of their processes is ended as any other)
+- [ ] The WSL step: `wsl --shutdown`, with a bounded wait and a fallback (F37). Since 0.1.10 WSL is
+      asked to shut down through Explorer after a whole-session blow; untested, and neither the
+      bounded wait nor the fallback is built
 - [ ] The two smaller controls in the tray, so that the red one is rarely needed: end one tree,
       picked from a list by memory and CPU; shut down WSL alone
 - [x] Its settings, none of them hard-coded (D53): `[blow] keep`, `restart`, `wsl`, `button` and
@@ -179,14 +210,21 @@ its price.
       (2026-12-02, 0.1.3; [`docs/img/ui-preview.png`](img/ui-preview.png))
 - [x] The panel as a window that opens from the tray icon, and the same entry in the tray's menu:
       one click, one confirmation; the hotkey's second press inside two seconds is its
-      confirmation (2026-12-02, 0.1.6: `src/ui.cpp`; `headroom ui --demo SECONDS` runs the icon
+      confirmation (superseded by D61: the hotkey only opens the question, and BLOW NOW is pressed
+      and held for a second) (2026-12-02, 0.1.6: `src/ui.cpp`; `headroom ui --demo SECONDS` runs the icon
       and the panel by themselves, where the button only prints; `tests/ui.ps1`, 24 checks;
       captured on the desktop as `ui-panel.png` and `ui-panel-confirm.png`)
-- [ ] The panel and the hotkey wired to the daemon's blow; a CLI form for the whole session,
-      refused to anything in the bucket or under a harness session
-- [ ] `[blow] restart`: what is opened again afterwards, through the desktop shell, never with the
-      daemon's own token (invariant 5)
-- [ ] An independent review by the other session before it is wired in
+- [x] The panel and the hotkey wired to the daemon's blow; a CLI form for the whole session,
+      refused to anything in the bucket or under a harness session (D61, 0.1.10: the hotkey and
+      `headroom blow --fire --yes` open the question; only a hardware press and hold answers it; the owner's hand test in the demo, 2026-12-03 21:58: it fired, twice, by a real hand)
+- [x] The hold shows its progress (D62, 0.1.11): a darker red sweeps across BLOW NOW over the second,
+      then LET GO TO BLOW; firing unchanged
+- [x] `[blow] restart`: what is opened again afterwards, through the desktop shell, never with the
+      daemon's own token (invariant 5) (0.1.10; untested: it follows a real blow only)
+- [x] Independent reviews before it was wired in: six, by readers who did not write it
+      (the review of the blow's wiring, which stopped the first version; the review of the wiring's fixes;
+      the final review of the blow; the review of the final fixes; the review of the panel check;
+      the review of the hold, of the design as merged)
 
 **Acceptance.**
 
@@ -201,10 +239,16 @@ its price.
       emptied it goes too
 - [ ] The desktop and headroom survive an unscoped plan in every case (checked on the plan,
       never by firing it)
-- [ ] A daemon that is not on the default pipe refuses to fire without a scope
+- [ ] A daemon that is not on the default pipe refuses to fire without a scope (by reading, in three
+      reviews: the one call that fires a whole session refuses off the default pipe. No test can
+      reach it, since only a hardware press and hold gets there)
 - [x] With the journal unwritable it still ends everything: it skips the suspend step (D50)
       (2026-12-02: the selftest, on a tree of its own; and `tests/blow.ps1` runs that path throughout)
-- [ ] A process in the bucket, or under a harness session, cannot fire it
+- [x] A process in the bucket, or under a harness session, cannot fire it (2026-12-03, 0.1.10: nothing
+      but a hardware press and hold on the panel fires it; posted and sent keys, clicks and held
+      presses fire nothing, and
+      `headroom blow --fire --yes` from under a harness session is refused, `tests/blow.ps1
+      -InputOnly`)
 - [ ] The WSL step ends a test distribution's processes (needs the owner's go-ahead: it ends
       whatever any session runs in WSL)
 - [ ] Fired for real once, by the owner, with the default exemption list

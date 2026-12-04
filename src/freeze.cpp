@@ -93,8 +93,69 @@ int Freezer::prune() {
     return static_cast<int>(before - ledger_.size());
 }
 
+std::vector<Key> Freezer::freeze_held(Key group, const std::vector<std::pair<Key, HANDLE>>& held, const std::function<bool()>& persist,
+                                      std::string* err) {
+    const DWORD self = GetCurrentProcessId();
+    std::vector<size_t> fresh;  // indexes into `held`: those not yet in the ledger
+    for (size_t i = 0; i < held.size(); ++i) {
+        const Key& k = held[i].first;
+        if (k.pid == self || k.pid == 0 || k.created == 0 || held[i].second == nullptr) continue;
+        if (listed(k)) continue;  // at most once each (D20): someone's pause holds it already
+        fresh.push_back(i);
+    }
+    std::vector<Key> done;
+    if (fresh.empty()) return done;
+    done.reserve(fresh.size());  // nothing below allocates once the first process is suspended
+    ledger_.reserve(ledger_.size() + fresh.size());
+    for (const size_t i : fresh) ledger_.push_back(FrozenRecord{held[i].first, group});
+    const auto unlist = [&](const Key& k) {
+        ledger_.erase(std::remove_if(ledger_.begin(), ledger_.end(), [&](const FrozenRecord& r) { return r.proc == k; }), ledger_.end());
+    };
+    // The journal names them before they are suspended (invariant 2). If it cannot be written, or
+    // writing it runs out of memory, they come back out of the ledger and none is suspended.
+    bool written = false;
+    try {
+        written = persist && persist();
+    } catch (const std::bad_alloc&) {
+        written = false;
+    }
+    if (!written) {
+        for (const size_t i : fresh) unlist(held[i].first);
+        if (err != nullptr) *err = "the journal could not be written";
+        return done;
+    }
+    int failed = 0;
+    for (const size_t i : fresh) {
+        if (nt::suspend_process(held[i].second) == 0) {
+            done.push_back(held[i].first);
+        } else {
+            ++failed;  // it was exiting: it is not suspended, so it is not listed
+            unlist(held[i].first);
+        }
+    }
+    if (log_)
+        log_("freeze", Line().u("group", group.pid).u("suspended", done.size()).i("rounds", 1).i("could_not", failed)
+                           .b("journal_unwritten", false));
+    return done;
+}
+
+bool Freezer::forget(const Key& proc) {
+    const size_t before = ledger_.size();
+    ledger_.erase(std::remove_if(ledger_.begin(), ledger_.end(), [&](const FrozenRecord& r) { return r.proc == proc; }), ledger_.end());
+    return ledger_.size() != before;
+}
+
+bool Freezer::listed(const Key& proc, Key* group) const {
+    for (const FrozenRecord& r : ledger_)
+        if (r.proc == proc) {
+            if (group != nullptr) *group = r.group;
+            return true;
+        }
+    return false;
+}
+
 int Freezer::freeze_exact(Key group, const std::function<std::vector<Key>()>& members, const std::function<bool()>& persist,
-                          std::string* err, DWORD also) {
+                          std::string* err) {
     struct Opened {
         HANDLE h;
         Key key;
@@ -106,12 +167,12 @@ int Freezer::freeze_exact(Key group, const std::function<std::vector<Key>()>& me
         std::vector<Opened> fresh;
         for (const Key& want : members()) {
             if (want.pid == self || want.pid == 0) continue;
-            const HANDLE h = OpenProcess(kAccess | also, FALSE, want.pid);
+            const HANDLE h = OpenProcess(kAccess, FALSE, want.pid);
             if (h == nullptr) continue;  // gone, or not ours to open: nothing to suspend
             const Key key{want.pid, created_of(h)};
             const bool another = want.created != 0 && key.created != want.created;  // the PID has passed to someone else
-            const bool listed = std::any_of(ledger_.begin(), ledger_.end(), [&](const FrozenRecord& r) { return r.proc == key; });
-            if (key.created == 0 || another || listed) {  // at most once each (D20)
+            const bool already = std::any_of(ledger_.begin(), ledger_.end(), [&](const FrozenRecord& r) { return r.proc == key; });
+            if (key.created == 0 || another || already) {  // at most once each (D20)
                 CloseHandle(h);
                 continue;
             }

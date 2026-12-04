@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -26,9 +27,22 @@ public:
     bool start(Handler h, std::string& err);  // false if the name is taken or the pipe cannot be made
     void stop();
 
+    // One thread serves one client at a time. A client that sends its request and then stops (one
+    // that was suspended between its request and its read, say) would hold that thread in its
+    // read, or in the flush after its answer, for good, and with it every later caller. Called
+    // from another thread: if the serving thread has been in client I/O for longer than
+    // `older_than_ms`, that I/O is cancelled and the client is dropped. The handler is never
+    // interrupted, and no other handle's I/O can be hit.
+    void unstick(DWORD older_than_ms);
+
 private:
     HANDLE create_instance(bool first);
     void loop(HANDLE first);
+    void io_begin(HANDLE p);
+    void io_end();
+    std::mutex io_mu_;
+    HANDLE io_handle_ = nullptr;  // the pipe instance the serving thread is reading from or writing to; null outside that
+    ULONGLONG io_since_ = 0;
     Handler handler_;
     std::thread thread_;
     std::atomic<bool> stop_{false};

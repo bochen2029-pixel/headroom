@@ -93,11 +93,17 @@ void PipeServer::loop(HANDLE p) {
         const HANDLE next = create_instance(false);
         if (connected) {
             std::string req;
-            if (read_line(p, req, 65536)) {
+            io_begin(p);
+            const bool asked = read_line(p, req, 65536);
+            io_end();
+            if (asked) {
                 ULONG client = 0;
                 GetNamedPipeClientProcessId(p, &client);
-                write_all(p, handler_(req, client) + "\n");
-                FlushFileBuffers(p);
+                const std::string answer = handler_(req, client) + "\n";  // never interrupted: only the I/O around it is
+                io_begin(p);
+                write_all(p, answer);
+                FlushFileBuffers(p);  // waits for the client to read: the place a silent client holds this thread
+                io_end();
             }
         }
         DisconnectNamedPipe(p);
@@ -105,6 +111,26 @@ void PipeServer::loop(HANDLE p) {
         if (next == INVALID_HANDLE_VALUE) return;
         p = next;
     }
+}
+
+void PipeServer::io_begin(HANDLE p) {
+    std::lock_guard<std::mutex> g(io_mu_);
+    io_handle_ = p;
+    io_since_ = GetTickCount64();
+}
+
+void PipeServer::io_end() {
+    std::lock_guard<std::mutex> g(io_mu_);
+    io_handle_ = nullptr;
+    io_since_ = 0;
+}
+
+// Under the lock the serving thread cannot leave its I/O and close the handle, so what is
+// cancelled is that instance's I/O and nothing else's.
+void PipeServer::unstick(DWORD older_than_ms) {
+    std::lock_guard<std::mutex> g(io_mu_);
+    if (io_handle_ == nullptr || GetTickCount64() - io_since_ < older_than_ms) return;
+    CancelIoEx(io_handle_, nullptr);
 }
 
 void PipeServer::stop() {
@@ -195,6 +221,17 @@ void selftest_pipe(Checks& c) {
     const bool answered = started && pipe_call(req, reply, 2000) == Call::Ok && Flat::parse(reply, f);
     check(c, answered && f.str("echo") == req, "pipe: one line in, one line out");
     check(c, answered && f.u64("client") == GetCurrentProcessId(), "pipe: the server knows the caller's PID");
+    // A client that sends its request and then neither reads nor leaves: the serving thread sits in
+    // the flush after its answer. Until that is cancelled, the next caller gets no answer.
+    const HANDLE mute = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    DWORD sent = 0;
+    const bool muted = mute != INVALID_HANDLE_VALUE && WriteFile(mute, "x\n", 2, &sent, nullptr) && sent == 2;
+    Sleep(300);
+    const bool held = muted && pipe_call(req, reply, 400) != Call::Ok;
+    server.unstick(100);
+    const bool freed = muted && pipe_call(req, reply, 2000) == Call::Ok;
+    if (mute != INVALID_HANDLE_VALUE) CloseHandle(mute);
+    check(c, held && freed, "pipe: a client that stops mid-call holds the serving thread only until it is unstuck");
     server.stop();
     check(c, pipe_call("{}", reply, 200) == Call::NoServer, "pipe: once stopped, it is gone");
     SetEnvironmentVariableW(L"HEADROOM_PIPE", had > 0 && had < 512 ? before : nullptr);

@@ -31,7 +31,22 @@ std::wstring pipe_name() {
     return p.empty() ? std::wstring(L"\\\\.\\pipe\\headroom") : p;
 }
 
-bool on_default_pipe() { return iequals(pipe_name(), L"\\\\.\\pipe\\headroom"); }
+// Windows takes several spellings for one pipe: either slash, any case, the \\?\ prefix for \\.\,
+// and trailing dots or spaces on a name given without \\?\. A daemon on the user's pipe under any
+// of them is still the user's daemon (problem 4 of the review of stage 2's fixes).
+bool is_default_pipe_name(const std::wstring& name) {
+    std::wstring p = name;
+    for (wchar_t& ch : p)
+        if (ch == L'/') ch = L'\\';
+    const bool verbatim = p.rfind(L"\\\\?\\", 0) == 0;  // taken as written, with no trimming
+    if (verbatim)
+        p[2] = L'.';
+    else
+        while (!p.empty() && (p.back() == L'.' || p.back() == L' ')) p.pop_back();
+    return iequals(p, L"\\\\.\\pipe\\headroom");
+}
+
+bool on_default_pipe() { return is_default_pipe_name(pipe_name()); }
 
 ULONG memory_priority(HANDLE h) {
     MEMORY_PRIORITY_INFORMATION m{};
@@ -92,6 +107,7 @@ bool journal_write(const Journal& j) {
                     .u("set_class", t.set.cls)
                     .u("set_io", t.set.io)
                     .u("set_mem", t.set.mem)
+                    .u("squeeze_mem", t.squeeze_mem)
                     .u("guard", t.guard_handle)
                     .str() +
                 "\n";
@@ -107,6 +123,7 @@ bool journal_write(const Journal& j) {
                     .u("set_class", p.set.cls)
                     .u("set_io", p.set.io)
                     .u("set_mem", p.set.mem)
+                    .u("squeeze_mem", p.squeeze_mem)
                     .u("set_mask", p.set_mask)
                     .str() +
                 "\n";
@@ -191,6 +208,7 @@ bool journal_read(Journal& j) {
                                static_cast<ULONG>(f.u64("set_mem"))};
             p.orig_mask = f.u64("orig_mask");
             p.set_mask = f.u64("set_mask");
+            p.squeeze_mem = static_cast<ULONG>(f.u64("squeeze_mem"));  // 0 in a journal from before the squeeze
             j.procs.push_back(p);
             continue;
         }
@@ -202,6 +220,7 @@ bool journal_read(Journal& j) {
         t.set = Priorities{static_cast<DWORD>(f.u64("set_class")), static_cast<ULONG>(f.u64("set_io")),
                            static_cast<ULONG>(f.u64("set_mem"))};
         t.guard_handle = f.u64("guard");
+        t.squeeze_mem = static_cast<ULONG>(f.u64("squeeze_mem"));
         j.trees.push_back(t);
     }
     return !header;
@@ -230,12 +249,14 @@ void selftest_state(Checks& c) {
     j.trees.push_back(t);
     j.trees.push_back(t);
     j.trees[1].job = L"Local\\headroom-tree-3-4";
+    j.trees[1].squeeze_mem = 1;
     ProcRecord pr;
     pr.key = Key{5678, 133981234567811111ull};
     pr.orig = Priorities{NORMAL_PRIORITY_CLASS, 2, 5};
     pr.set = Priorities{BELOW_NORMAL_PRIORITY_CLASS, 1, 2};
     pr.orig_mask = 0xFFFF;
     pr.set_mask = 0xFFF0;
+    pr.squeeze_mem = 1;
     j.procs.push_back(pr);
     j.enabled = false;
     j.frozen.push_back(FrozenRecord{Key{777, 133981234567822222ull}, t.root});
@@ -243,6 +264,11 @@ void selftest_state(Checks& c) {
     Journal back;
     const bool round = journal_write(j) && journal_read(back);
     check(c, round, "state: a journal is written atomically and read back");
+    check(c, is_default_pipe_name(L"\\\\.\\pipe\\headroom") && is_default_pipe_name(L"//./pipe/HEADROOM") &&
+                 is_default_pipe_name(L"\\\\?\\pipe\\headroom") && is_default_pipe_name(L"\\\\.\\pipe\\headroom. ") &&
+                 !is_default_pipe_name(L"\\\\.\\pipe\\headroom-test-1") && !is_default_pipe_name(L"\\\\.\\pipe\\headroom2") &&
+                 !is_default_pipe_name(L""),
+          "state: the user's pipe is known under every spelling Windows takes for it, so a test knob is never read on it");
     check(c, round && back.daemon_pid == 4242 && back.daemon_created == j.daemon_created && back.guard_pid == 4343 &&
                  back.guard_created == j.guard_created && !back.clean && back.level == 3,
           "state: the header survives");
@@ -256,6 +282,11 @@ void selftest_state(Checks& c) {
     check(c, round && back.frozen.size() == 1 && back.frozen[0].proc == Key{777, 133981234567822222ull} &&
                  back.frozen[0].group == t.root && !back.enabled && back.has_state,
           "state: the suspend ledger and the governor's on/off state survive");
+    const Priorities was{NORMAL_PRIORITY_CLASS, 2, 5}, low{BELOW_NORMAL_PRIORITY_CLASS, 1, 2};
+    check(c, round && back.trees[0].squeeze_mem == 0 && back.trees[1].squeeze_mem == 1 && back.procs[0].squeeze_mem == 1 &&
+                 mem_is_headrooms(2, was, low, 0) && mem_is_headrooms(1, was, low, 1) && !mem_is_headrooms(1, was, low, 0) &&
+                 !mem_is_headrooms(5, was, low, 1) && !mem_is_headrooms(3, was, low, 1) && mem_is_headrooms(1, was, was, 1),
+          "state: the squeeze's memory priority survives; a restore knows both values headroom may have left, and no other");
     check(c, class_rank(IDLE_PRIORITY_CLASS) < class_rank(BELOW_NORMAL_PRIORITY_CLASS) &&
                  class_rank(BELOW_NORMAL_PRIORITY_CLASS) < class_rank(NORMAL_PRIORITY_CLASS),
           "state: priority classes rank Idle < Below Normal < Normal");

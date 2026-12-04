@@ -466,6 +466,7 @@ private:
                 if (k == "margin") ok = size_text(v, k, s_.ram_margin);
                 else if (k == "commit_headroom") ok = size_text(v, k, s_.ram_commit_headroom);
                 else if (k == "allow_kill") ok = boolean(v, k, s_.ram_allow_kill);
+                else if (k == "gate_wait_s") ok = integer(v, k, 0, 86400, s_.ram_gate_wait_s);
                 else known = false;
             } else if (t.name == "vram") {
                 if (k == "margin") ok = size_text(v, k, s_.vram_margin);
@@ -914,6 +915,7 @@ std::string settings_text(const Settings& s) {
     o += "margin = " + quoted(s.ram_margin) + "\n";
     o += "commit_headroom = " + quoted(s.ram_commit_headroom) + "\n";
     o += std::string("allow_kill = ") + yes_no(s.ram_allow_kill) + "\n";
+    o += "gate_wait_s = " + std::to_string(s.ram_gate_wait_s) + "\n";
     o += "\n[vram]\n";
     o += "margin = " + quoted(s.vram_margin) + "\n";
     o += "\n[disk]\n";
@@ -976,7 +978,7 @@ never_touch = [
   "ApplicationFrameHost.exe", "svchost.exe", "dllhost.exe", "taskhostw.exe",
   "backgroundTaskHost.exe", "SecurityHealthHost.exe", "WindowsTerminal.exe", "Taskmgr.exe",
   "OpenConsole.exe", "conhost.exe",   # except as a member of a tree job (D27)
-  "headroom.exe", "vramtop.exe",
+  "headroom.exe",
 ]
 
 [bucket]                 # set per process and only ever lowered (D23)
@@ -1029,6 +1031,7 @@ class = "heavy"
 margin          = "max(4GiB, 12.5%)"
 commit_headroom = "10%"
 allow_kill      = false
+gate_wait_s     = 600    # while memory is short a `headroom run` waits this long, then starts anyway; 0: it never waits
 
 [vram]                   # stage 3
 margin = "1.5GiB"
@@ -1036,7 +1039,7 @@ margin = "1.5GiB"
 [disk]                   # stage 2
 warn_free     = "15GiB"  # absolute: every volume on the first machine was under 7% free (D29)
 critical_free = "5GiB"
-volumes       = []       # empty: the system volume and any volume a bucket tree works on
+volumes       = []       # empty: the system volume and the volume TEMP is on (D58)
 )cfg";
 }
 

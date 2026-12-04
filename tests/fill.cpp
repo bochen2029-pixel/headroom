@@ -11,8 +11,10 @@
 //   at MBPS MB/s (default: as fast as it can), holds them until S seconds after the start, then
 //   deletes them. Every file is opened delete-on-close, so a crash or a kill removes it too.
 //   Refuses: a folder on the system volume; a write that would leave the volume under G GiB free
-//   (default 20); N above 100 GiB. --dry-run validates the arguments, prints the plan as JSON and
-//   exits without writing.
+//   (default 20); N above 100 GiB. G may be 0 only on a volume smaller than 4 GiB, which is what
+//   the disk-space test makes for itself (tests/pressure.ps1): there the daemon's critical line is
+//   the limit under test. --dry-run validates the arguments, prints the plan as JSON and exits
+//   without writing.
 //
 // Output: one JSON line. Exit: 0 ran (or dry run), 1 bad arguments or refused, 2 a write failed.
 #define WIN32_LEAN_AND_MEAN
@@ -99,7 +101,7 @@ int wmain(int argc, wchar_t** argv) {
     if (mb < 1 || mb > 100 * 1024) return usage("--mb N is required, from 1 to 102400");
     if (seconds < 1 || seconds > 3600) return usage("--seconds S is required, from 1 to 3600");
     if (rate < 0 || rate > 100000) return usage("--rate must be from 1 to 100000 (0 or absent = as fast as it can)");
-    if (min_free_gb < 1) return usage("--min-free-gb must be at least 1");
+    if (min_free_gb < 0) return usage("--min-free-gb must not be negative");
 
     wchar_t sysroot[MAX_PATH] = {};
     GetEnvironmentVariableW(L"SystemRoot", sysroot, MAX_PATH);
@@ -108,6 +110,9 @@ int wmain(int argc, wchar_t** argv) {
     if (_wcsicmp(vol.c_str(), sysvol.c_str()) == 0) return usage("refused: --dir is on the system volume");
     ULARGE_INTEGER free_bytes{}, total{}, total_free{};
     if (!GetDiskFreeSpaceExW(dir.c_str(), &free_bytes, &total, &total_free)) return usage("cannot read free space");
+    // No floor at all is for a volume made for the test, never for one that holds anyone's files.
+    if (min_free_gb == 0 && total.QuadPart >= (4ull << 30))
+        return usage("refused: --min-free-gb 0 is only for a test volume smaller than 4 GiB");
     const long long free_gb = static_cast<long long>(free_bytes.QuadPart >> 30);
     const long long after_gb = static_cast<long long>((free_bytes.QuadPart - std::min<uint64_t>(free_bytes.QuadPart,
                                                                                               static_cast<uint64_t>(mb) << 20)) >> 30);

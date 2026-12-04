@@ -78,6 +78,13 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()).TrimEnd('\') ("headroom-desk-" +
 New-Item -ItemType Directory -Force $scratch | Out-Null
 $env:HEADROOM_STATE = Join-Path $scratch 'state'
 $env:HEADROOM_PIPE = '\\.\pipe\headroom-desk-' + $PID
+# Roomy, scripted readings of memory and free space (F41): this test is not about the ladder, and on
+# a machine short of memory the test daemon's own ladder would hold the test's commands at its gate.
+New-Item -ItemType Directory -Force $scratch | Out-Null
+$env:HEADROOM_TEST_MEMORY = Join-Path $scratch 'memory-roomy.txt'
+Set-Content -Path $env:HEADROOM_TEST_MEMORY -Value ('{0} {1} {2} {3}' -f 48GB, 30GB, 96GB, 64GB)
+$env:HEADROOM_TEST_DISK = Join-Path $scratch 'disk-roomy.txt'
+Set-Content -Path $env:HEADROOM_TEST_DISK -Value ('T:\ {0} {1}' -f 500GB, 1000GB)
 $env:HEADROOM_CONFIG = Join-Path $scratch 'headroom.toml'
 function Say([string]$s) { Add-Content -Path $Log -Value $s; Write-Output $s }
 Set-Content -Path $Log -Value ("# headroom desk test, {0}; the session unlocked, the keyboard and mouse quiet for {1:N0} s" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), [HrDesk]::IdleSeconds())

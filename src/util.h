@@ -114,6 +114,16 @@ inline bool glob(std::wstring_view pat, std::wstring_view s) {
 // ---- time
 inline uint64_t ft64(const FILETIME& f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; }
 
+// The system time on the clock a process's creation time is stamped with: the precise one. The
+// usual call (GetSystemTimeAsFileTime) moves only on clock ticks and can read EARLIER than the
+// creation time of a process a few milliseconds old (F27). Whatever is compared with creation
+// times ("born before this moment") is stamped with this.
+inline uint64_t precise_now() {
+    FILETIME f{};
+    GetSystemTimePreciseAsFileTime(&f);
+    return ft64(f);
+}
+
 // Seconds on the performance counter, from an arbitrary origin.
 inline double now_s() {
     static const double per_tick = [] {
