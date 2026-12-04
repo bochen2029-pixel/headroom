@@ -120,7 +120,10 @@ in the bucket: priority plus fence is not enough on this machine. (2) Descendant
 Node harness escape the tree job: lineage containment, the thing this tool adds over Process
 Lasso, does not hold.
 
-## Stage 2 · RAM ladder and disk-space watchdog · 0.2.0
+## Stage 2 · RAM ladder and disk-space watchdog · 0.2.0 · done 2026-12-03
+
+**Done, and the first release (D63):** every item below is met (F43, F44, F45), the memory item at its
+limit; the falsifier did not fire.
 
 In work by the helper session on a branch of its own, reviewed and
 merged by the main session. 2026-12-02: the pure core (`src/ram.*`, `src/diskwatch.*`) and, wired into
@@ -149,12 +152,15 @@ the audit's changes to `tests/pressure.ps1`. On the merged tree: selftest 225 ch
 in D58. The three items below are still open: they need the eater and the filler, under the owner's
 go-ahead of 2026-12-02.
 
-- [ ] Tests that are not about the ladder give their daemon scripted, roomy readings: a quiet test's daemon
+- [x] Tests that are not about the ladder give their daemon scripted, roomy readings: a quiet test's daemon
       reads the machine's real memory, and on a short machine its own ladder holds the test's commands
-      (it happened: F41)
+      (it happened: F41) (done 2026-12-03 in the ten quiet tests that start a daemon)
 
-- [ ] A memory eater in the bucket cannot hold available RAM below half the margin for more than 5 s
-      (**measured 2026-12-03 and NOT met: 8.0 s.** `tests/pressure.ps1 -Only memory`, a 6 GiB eater under a
+- [x] A memory eater in the bucket cannot hold available RAM below half the margin for more than 5 s
+      (**met on 0.1.11, 2026-12-03 23:31, at its limit: the three judged runs 5.0, 2.5 and 3.0 s** (F44); the
+      worst is an eater that stops just under the line, where the 3 s hold decides. The falsifier's case, an
+      eater at 2 GiB/s, was paused before zero in three runs of three, 2.5 to 2.7 s below the line (F45).
+      Before D59: **measured 2026-12-03 and NOT met: 8.0 s.** `tests/pressure.ps1 -Only memory`, a 6 GiB eater under a
       test daemon that saw 9 GiB: the ladder gated at 7.76 GiB, squeezed at 5.89, and paused and trimmed the
       eater, 6.00 GiB of working set to 0. But the pause came 5.0 s after the line was crossed (a 3 s hold
       plus up to two 1 s snapshots), the trim took 0.6 s, and the pages took 2.3 s to come back: F42. The

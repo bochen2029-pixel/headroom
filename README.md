@@ -5,17 +5,29 @@ compiles, renders, and fleets of coding-agent sessions that each fan out tool pr
 into a *bucket* that runs at lower priority on fewer cores. Your side of the machine is never limited.
 
 Free, open source, MIT. One small native program with verbs: no driver, no service, no DLL injection, no network,
-no third-party code. Until the first packaged release, which comes with version 0.2.0, it is built from source
-with `build.bat`.
+no third-party code. Download it from [Releases](https://github.com/bochen2029-pixel/headroom/releases/latest),
+or build it from source with `build.bat`.
 
-> **Status: 0.1.11, a preview.** Stage 1, the CPU core, is built and its acceptance list is met on the machine it
-> was developed on. Stage 2, memory and disk space, is built: its disk item is met, and its memory item is not met
-> yet (8.0 s where 5 s is allowed; the ladder has been changed since and is to be measured again). The emergency
-> blow is built, and fires only when a person presses and holds BLOW NOW in the tray panel for a second.
+> **Status: 0.2.0, the first release.** Stages 1 and 2, the CPU core and memory and disk space, are built, and
+> their acceptance lists are met on the machine they were developed on: the memory item at its limit (5.0 s in the
+> worst run, where 5 s is allowed). The emergency blow is built, and fires only when a person presses and holds
+> BLOW NOW in the tray panel for a second.
 > **By default it governs only what `headroom run` starts**; demoting what it did not start (`act`), and starting
 > at logon, are each yours to turn on.
 
 ![The tray icons at each state, the flyout and the panel](docs/img/ui-preview.png)
+
+## Download
+
+From [Releases](https://github.com/bochen2029-pixel/headroom/releases/latest): `headroom-0.2.0-win-x64.zip` holds
+`headroom.exe`, `headroomw.exe`, the license, this README and the guide for users, administrators and developers
+(PDF). `SHA256SUMS.txt` lists the checksums; check the zip with `Get-FileHash .\headroom-0.2.0-win-x64.zip` in
+PowerShell. Unzip it to a folder you keep, read [Safety](#safety-what-it-changes-on-your-machine) first, then
+`headroom selftest`, and `headroom ui --demo 60` to see the tray icon and its panel on their own (that panel's
+button ends nothing). The daemon runs from an elevated terminal. Windows 11, 64-bit.
+
+The exe is not code-signed, so Windows SmartScreen may warn before its first run (More info, then Run anyway),
+and a browser may warn on the download.
 
 ## Why
 
@@ -73,7 +85,7 @@ message, a synthesized key or a script fires nothing. The blow's hotkey (unbound
 
 ![BLOW NOW held: the fill at 60% of the second, and full](docs/guide/img/panel-hold.png)
 
-What is built and tested in 0.1.11:
+What is built and tested in 0.2.0:
 
 - **The plan and its preview.** `headroom blow --list` shows what the blow would end right now and what would
   survive, with the memory it would give back. It ends nothing.
@@ -134,12 +146,14 @@ claims ledger, [`docs/CLAIMS.md`](docs/CLAIMS.md), with its conditions in full.
 - **Its own cost** (F36). With everything on (the classifier once a second over 448 processes, the tray, the
   pipe), the daemon used 0.70% of one core over 60 s, which is 0.044% of the machine, with 4.8 MB of private
   memory. The guard: no measurable CPU and 1.6 MB.
-- **Memory under a real eater** (F42). A test daemon saw 9.0 GiB available against a margin of 7.96 GiB, and a
-  6 GiB eater under `headroom run` was gated, squeezed, paused and trimmed (6.00 GiB of working set to 0); none
-  of the 406 other processes showed a change of the kind Headroom makes. But the reading stayed below half the
-  margin for 8.0 s, against the 5 s the acceptance list allows. The ladder has been changed since (D59: memory is
-  read at every tick, and a fast fall pauses at once); the change passes its scripted tests and has not yet been
-  measured under real pressure.
+- **Memory under a real eater** (F42, F44, F45). A test daemon saw 9.0 GiB available against a margin of
+  7.96 GiB, and a 6 GiB eater under `headroom run` was gated, squeezed, paused and trimmed (6.00 GiB of working
+  set to 0); none of the 406 other processes showed a change of the kind Headroom makes. In that first run the
+  reading stayed below half the margin for 8.0 s, against the 5 s the acceptance list allows. After the ladder
+  was changed (D59: memory is read at every tick, and a fast fall is paused at once), three runs gave 5.0, 2.5
+  and 3.0 s. The worst is an eater that stops just under the line, where a 3 s hold against flapping decides:
+  it meets the limit with no margin. An eater at 2 GiB/s, the stage's falsifier, was paused before memory ran
+  out in three runs of three, 2.5 to 2.7 s below the line, and zero was never reached.
 - **Disk space** (F43). On a 1 GiB test volume with the lines at 300 and 150 MiB, a filler under `headroom run`
   writing 20 MB/s was suspended at 147.2 MiB free, the free space did not move for 8 s, and the filler went on 5 s
   after space was freed. None of the 410 other processes showed a change of the kind Headroom makes.
@@ -147,8 +161,8 @@ claims ledger, [`docs/CLAIMS.md`](docs/CLAIMS.md), with its conditions in full.
   one pass, 131 ms inside the engine and 227 ms for the command, while a control tree beside it ran on.
 - `headroom selftest` runs 246 checks across every module, starting and ending a few small processes of its own.
 
-Not measured yet: the memory ladder since its change, and a faster eater (the falsifier's case); a writer in a
-tree with no job, and a real volume; and the blow on a whole session.
+Not measured yet: an eater faster than 2 GiB/s, several at once, and memory pressure on a busy machine; a
+writer in a tree with no job, and a real volume; and the blow on a whole session.
 
 ## Building from source
 
@@ -166,8 +180,8 @@ build.bat clean
 what the logon task starts. Run `headroom selftest` after a build.
 
 The guide, for users, administrators and developers, is in [`docs/guide/`](docs/guide/), written in Markdown.
-`python docs/guide/build.py` typesets it as a PDF (pandoc and XeLaTeX; on Windows through WSL). From 0.2.0 the PDF
-is a release asset.
+`python docs/guide/build.py` typesets it as a PDF (pandoc and XeLaTeX; on Windows through WSL). The PDF comes
+with each release.
 
 ## Commands
 
@@ -232,9 +246,8 @@ made the calls, and gave the go-ahead for every test that loads the machine.
 
 ## Roadmap
 
-- **0.2.0: stage 2 finished, and the first packaged release.** Stage 2 (memory and disk space) is built; 0.2.0
-  waits for its memory item to be met under real pressure (D59). If it cannot be met, a per-tree commit cap
-  becomes the default for launched trees, as the stage's falsifier says. Kill stays off.
+- **0.2.0, 2026-12-03: stage 2 finished, and the first packaged release.** Memory and disk space, met under
+  real pressure (F43, F44, F45); the falsifier did not fire, so per-tree commit caps stay opt-in. Kill stays off.
 - **Stage 2b: the rest of the emergency blow.** Launched trees ended through their jobs, a bounded wait and a
   fallback for the WSL step, the two smaller controls, and one real blow, fired by the owner.
 - **Stage 3: the VRAM gate and agent-facing admission.** A GPU job that would not fit is queued or refused, and

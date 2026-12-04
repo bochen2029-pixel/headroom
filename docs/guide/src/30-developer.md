@@ -7,7 +7,7 @@ house rules that keep its claims honest, and the road ahead.}
 # The design in brief {#design}
 
 The design is `headroom-spec-draft.md`, draft v0.3: the one place where intent lives (D13). This
-chapter is a map of it, as built in 0.1.11. `docs/ARCHITECTURE.md` maps the design onto files.
+chapter is a map of it, as built in 0.2.0. `docs/ARCHITECTURE.md` maps the design onto files.
 
 ## The model
 
@@ -167,7 +167,7 @@ drives the wired daemon with scripted sensors.
 | Re-pause back-off | a tree paused again within 60 s of a resume makes the next resume wait twice as long, up to 32 times |
 | The gate | also stays shut while any tree is paused |
 | Fall rule (D59) | below the pause line and either under 1/16 of the margin, or falling at 1/32 of the margin per second or faster over at least three readings, each lower than the last, spanning at least 0.5 s, or two falling readings whose rate would reach that floor within two intervals: the pause is due at once |
-| Commit | free commit below the headroom enters level 3; level 4 is commit below a quarter of it with everything paused, and only warns in 0.1.11 |
+| Commit | free commit below the headroom enters level 3; level 4 is commit below a quarter of it with everything paused, and only warns in 0.2.0 |
 
 The disk watch leaves its warning above 1.05 times the warning line, held 5 s; while critical it
 pauses new writers every 5 s and repeats its warning every 10 minutes. The numbers that the spec does
@@ -281,7 +281,7 @@ missing glyphs, lines that run into the margin, unresolved references and leftov
 
 ## The selftest
 
-`headroom selftest` runs offline checks of the modules, 246 in 0.1.11, and exits 3
+`headroom selftest` runs offline checks of the modules, 246 in 0.2.0, and exits 3
 when one fails. Each module has a `selftest_...` function (`nt::selftest` for the native calls)
 except the daemon, `observe` and the sensing half of a tick, which the test scripts cover; every
 native call brings its own check, and the pure modules (the classifier, the ladder, the watch, the
@@ -393,22 +393,17 @@ These are the habits that keep Headroom's claims honest. They bind anyone who ch
 `docs/ROADMAP.md` holds each stage as a checklist, with its acceptance list, its numbers and its
 falsifier.
 
-| Stage | Version | Scope | State at 0.1.11 |
+| Stage | Version | Scope | State at 0.2.0 |
 |----------------|---------|----------------------------------------|---------------------------------------|
 | Scaffold | 0.0.1 | The build, the verb table, the ledgers | done |
 | Stage 0 | none | Experiments that settle the [T] claims | mostly done; open: the harness's own UI inside the bucket (T6), the focus and audio rule with a person at the keyboard (T8), VRAM of a paused process (T11), and the owner's day-zero experiment (spec Appendix C) |
 | Stage 1 | 0.1.0 | The CPU core: the bucket, the fence and the knob, `run`, act mode, journal and guard, tray, flyout and hotkeys, autostart | done; every acceptance item met |
-| Stage 2 | 0.2.0 | Memory ladder and disk-space watch | built; disk item met; memory item not met (8.0 s against 5 s, F42), its fix (D59) built and not yet measured under pressure |
+| Stage 2 | 0.2.0 | Memory ladder and disk-space watch | done; every acceptance item met, the memory item at its limit (5.0 s against 5 s in the worst of three runs, F44); the falsifier did not fire (F45) |
 | Stage 2b | 0.2.1 | The emergency blow | built; a blow of the whole session fires only on a press and hold on the tray panel (0.1.10), and none has been fired for real; open: launched trees ended through their jobs, the WSL step's bounded wait and fallback, the two smaller tray controls, and five acceptance items, among them the WSL step on a test distribution and one real blow by the owner |
 | Stage 3 | 0.3.0 | The VRAM gate and admission for agents | not built |
 | Stage 4 | optional | Closed-loop level from the probe, per-app profiles, network priority, per-rule hard caps | not built |
 
-**Next.** The pause's latency (D59): memory read at every tick and a pause on a fast fall are built
-and pass the scripted tests; they are measured again under real pressure, with a faster eater too.
-If the item is still not met, a per-tree commit cap (designed as opt-in in spec §9, and not yet
-built) is built and made the default for launched trees, as stage 2's falsifier says. Quiet tests
-that are not about the ladder get scripted, roomy memory readings (D58). 0.2.0, the first packaged
-release, follows (D57).
+**Next.** Stage 2b's open items, listed in the table, which stay with 0.2.1 (D63).
 
 **Stage 3** gates GPU work: a second GPU job that would not fit is queued or refused with a clear
 message; an over-commit alert names the processes involved; and `status --json` and a stdio MCP
@@ -421,5 +416,6 @@ day-zero experiment leaves the desktop sluggish, so the bottleneck is not CPU sc
 yet). Stage 1: probe p95 above three times idle at every level with the burner in the bucket, or
 descendants of a wrapped Node harness escaping the tree job; neither happened. Stage 2: trimming and
 pausing cannot restore the margin against an eater that allocates quickly, so hard per-tree caps
-must become the default. Stage 2b: the desktop does not come back usable after a real blow. Stage
+must become the default. It did not happen: an eater at about 2 GiB/s was paused before memory
+ran out, and the caps stay opt-in (F45). Stage 2b: the desktop does not come back usable after a real blow. Stage
 3: jobs the gate admitted still spill to system memory.

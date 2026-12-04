@@ -5,7 +5,7 @@ glossary, every measured result with the conditions it was measured under, and t
 
 # Command reference {#app-commands}
 
-Every verb and option of `headroom.exe` 0.1.11, taken from `headroom --help` and from each verb's
+Every verb and option of `headroom.exe` 0.2.0, taken from `headroom --help` and from each verb's
 own usage text, which the verb prints when it is given arguments it does not take.
 `headroomw.exe` takes the same verbs; it has no console window and is what the logon task starts.
 Square brackets mark what is optional, a bar separates alternatives, and `PID` is a process ID.
@@ -54,7 +54,7 @@ line on the error stream says so (invariant 6). The command line after `--` is p
 |-------------------|---------------------------------------------------------------------------------|
 | `--quiet` | No line on the error stream when no daemon is running. |
 | `--no-wait` | When the daemon's memory gate is shut, exit at once with code 75 instead of waiting for up to `[ram] gate_wait_s`. |
-| `--name N`, `--vram SIZE` | Accepted for stage 3's admission control (the VRAM gate), and ignored in 0.1.11. |
+| `--name N`, `--vram SIZE` | Accepted for stage 3's admission control (the VRAM gate), and ignored in 0.2.0. |
 
 It returns the command's own exit code; its own failures are 127 (the command was not found),
 126 (it could not be started), 75 (`--no-wait` at a shut gate) and 1 (bad arguments). The
@@ -240,7 +240,7 @@ for one second and lets go on it (chapter \ref{blow}).
 
 | Command | Meaning |
 |-------------------------|---------------------------------------------------------------------------|
-| `headroom selftest` | Offline checks of the modules, 246 in 0.1.11. It acts only on processes it starts for its own checks. Exit code 3 if one fails. |
+| `headroom selftest` | Offline checks of the modules, 246 in 0.2.0. It acts only on processes it starts for its own checks. Exit code 3 if one fails. |
 | `headroom mcp` | A stdio MCP server with Headroom's figures for agents: stage 3, not built. Exits with code 5. |
 | `headroom --about` | A self-description as one JSON line: the version, the stage, the verbs, and whether a daemon answers. |
 | `headroom --version` | The version and the stage, in one line. |
@@ -274,7 +274,7 @@ for one second and lets go on it (chapter \ref{blow}).
 
 # Configuration defaults {#app-config}
 
-This is the default configuration file of version 0.1.11, exactly as `headroom config --defaults`
+This is the default configuration file of version 0.2.0, exactly as `headroom config --defaults`
 prints it. `headroom config --init` writes the same text to `%LOCALAPPDATA%\headroom\headroom.toml`
 when there is no file. Every key is optional, and a key that is missing keeps the value shown here.
 Chapter \ref{config} explains each key, with the values it accepts; the table after the listing
@@ -294,7 +294,7 @@ says in one line what each section holds.
 | `[away]` | How long without input, and without audio, before the fence drops to level 0. |
 | `[blow]` | The emergency blow: the exemption list, the restart list, the WSL step, the button, the question. |
 | `[[rule]]` | The three built-in rules: build drivers, the encoder, and Claude Code sessions. Any rule in your file replaces all three. |
-| `[ram]` | The memory ladder: the margin, the commit headroom, the gate's wait. `allow_kill` changes nothing in 0.1.11: the ladder's last level is not built. |
+| `[ram]` | The memory ladder: the margin, the commit headroom, the gate's wait. `allow_kill` changes nothing in 0.2.0: the ladder's last level is not built. |
 | `[vram]` | For stage 3's VRAM gate, which is not built: read and checked, and used for nothing. |
 | `[disk]` | The disk watch's two lines and the volumes it watches. An empty list watches the system volume and the volume of the daemon's `TEMP` folder (D58). |
 
@@ -519,12 +519,17 @@ of these numbers is a promise about another machine.
 | With stage 2's sensors | 0.52% of one core against 0.37% without them; private memory unchanged. | One idle tree, 8 s, counted in CPU cycles (F38). |
 | One process snapshot | 17.7 to 19.6 ms of CPU for 481 to 504 processes with the machine 100% busy; 8.6 to 12 ms for about 490 processes in a later reading. | F21, F26. |
 
+```{=latex}
+\needspace{15\baselineskip}
+```
+
 ## Memory: the ladder
 
 | Measured | Result | Conditions |
 |-------------------|--------------------------------------|-----------------------------------|
-| An eater in the bucket | In seconds after the eater was adopted: gate at 2.33, squeeze at 6.11; the line of half the margin crossed at about 9.9; paused at 14.93, and its working set trimmed from 6.00 GiB to nothing by 15.52; available memory back above the line 2.3 s later. **Below half the margin for 8.0 s, against the 5 s allowed: stage 2's memory item is not met.** A second command at the shut gate was refused (exit code 75). None of 406 other processes changed. | A test daemon whose reading was shifted so it saw 9.0 GiB available, against a margin of 7.96 GiB; an eater taking 6 GiB at about 0.5 GiB/s through `headroom run` (F42). |
-| The changes of D59 | Memory read at every tick, and a pause at once on a fast fall: they pass the scripted tests. **Not measured under real memory pressure.** | 0.1.10 (D59). |
+| An eater in the bucket, before D59 | In seconds after the eater was adopted: gate at 2.33, squeeze at 6.11; the line of half the margin crossed at about 9.9; paused at 14.93, and its working set trimmed from 6.00 GiB to nothing by 15.52; available memory back above the line 2.3 s later. **Below half the margin for 8.0 s, against the 5 s allowed: before D59, stage 2's memory item was not met.** A second command at the shut gate was refused (exit code 75). None of 406 other processes changed. | A test daemon whose reading was shifted so it saw 9.0 GiB available, against a margin of 7.96 GiB; an eater taking 6 GiB at about 0.5 GiB/s through `headroom run` (F42). |
+| An eater in the bucket, after D59 | The longest stretch below the pause line in the three judged runs: **5.0 s, 2.5 s and 3.0 s, against the 5 s allowed: stage 2's memory item is met, at its limit** (before D59: 8.0 s). The worst run is the case left to the 3 s hold by design: an eater that stops just under the line, where the reading stays for the hold, a tick, and about a second for the pages to come back. A slower machine could take that case over 5\ s. | The same test daemon: 9.0 GiB seen, a margin of 7.96 GiB, the pause line at 3.98 GiB; an eater taking 6 GiB at about 1 GiB/s; the machine 2 to 12% busy. One more run was not judged: something else on the machine freed about 1.7 GiB while it ran (F44). |
+| A fast eater, after D59 | Paused before memory ran out in three runs of three: 2.5 to 2.7 s below the pause line, the lowest reading 0.25 to 0.75 GiB, zero never reached. Stage 2's falsifier did not fire: trimming and pausing restore the margin, so hard per-tree caps stay opt-in. | A test daemon that saw 6.0 GiB, against a margin of 5.0 GiB (the pause line at 2.5 GiB); an eater taking 6 GiB at about 2 GiB/s; the same night, the machine 2 to 12% busy (F45). |
 
 ## Disk
 
@@ -545,7 +550,8 @@ of these numbers is a promise about another machine.
 
 ## Not measured yet
 
-- Stage 2's memory item since the changes of D59, and an eater faster than 0.5 GiB/s.
+- The memory ladder against an eater faster than about 2 GiB/s, against several eaters at once,
+  and on a machine under heavy load (F44, F45).
 - A real blow of the whole session, its WSL step and its restart list. (A press and hold by hand,
   and the fill, were tried in `headroom ui --demo`, whose blow only prints.) No script can reach the refusals made at the press itself (a test's
   daemon, a daemon that is stopping, a second blow within 10 s): they were checked by reading the

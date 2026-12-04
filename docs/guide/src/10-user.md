@@ -128,10 +128,12 @@ only warns in this version (chapter \ref{memory-disk}).
 
 # Getting Headroom {#getting}
 
+Headroom comes as a packaged release, ready to run (section \ref{releases}), or as source that you
+build yourself.
+
 ## Build from source
 
-Until 0.2.0 there is no packaged release: Headroom is built from source. You need Git and Visual
-Studio 2022 with the C++ tools.
+You need Git and Visual Studio 2022 with the C++ tools.
 
 ```powershell
 git clone https://github.com/bochen2029-pixel/headroom
@@ -149,7 +151,7 @@ warnings at `/W4 /WX` and links two programs at the root of the repository:
 
 Put the folder on your `PATH`, or call the programs by their full path.
 
-## Check the build
+## Check the build {#check-build}
 
 ```powershell
 headroom --version
@@ -167,10 +169,25 @@ Leave the two programs where `build.bat` puts them. The logon task (chapter \ref
 at `headroomw.exe` beside `headroom.exe`; if you move them, run `headroom autostart on` again from
 the new place.
 
-## Packaged releases
+## Packaged releases {#releases}
 
-From 0.2.0, packaged releases will be published on the repository's Releases page. 0.2.0 waits for
-stage 2's memory item (D57, D59).
+0.2.0 is the first packaged release (D63). On the repository's
+[Releases page](https://github.com/bochen2029-pixel/headroom/releases), `headroom-0.2.0-win-x64.zip` holds
+`headroom.exe`, `headroomw.exe`, `LICENSE`, `README.md` and this guide, and `SHA256SUMS.txt`
+beside it lists the checksums. To check the zip, run this in PowerShell in the folder you saved it
+to, and compare the hash it prints with the zip's line in `SHA256SUMS.txt` (the case of the letters
+does not matter):
+
+```powershell
+Get-FileHash .\headroom-0.2.0-win-x64.zip -Algorithm SHA256
+```
+
+Unzip it to a folder you keep, such as `C:\Tools\headroom`: `headroomw.exe` and
+`headroom autostart` expect the programs to stay where they are. Then check them as in section
+\ref{check-build}.
+
+**The programs are not code-signed.** Windows SmartScreen may warn before the first run: choose
+*More info*, then *Run anyway*. A browser may also warn when it downloads the zip.
 
 # First steps {#first-steps}
 
@@ -239,7 +256,7 @@ work (invariant 6).
 `[ram] gate_wait_s` (600 s by default), and then starts anyway. With `--no-wait` it does not wait:
 it exits at once with code 75.
 
-**If its tree was paused** while it ran, the wrapper does not say so in 0.1.11: a note on the error
+**If its tree was paused** while it ran, the wrapper does not say so in 0.2.0: a note on the error
 stream as the command returns is designed (D21) but not built. `headroom why` tells what happened.
 
 The command sees three variables: `HEADROOM` (`daemon` when a daemon answered the wrapper,
@@ -447,7 +464,7 @@ When available memory falls into the margin, it climbs a ladder (spec §9).
 | 1 Gate | available memory falls below the margin | new heavy work waits: `headroom run` holds a command before it starts |
 | 2 Squeeze | below three quarters of the margin | the bucket's memory priority drops to very low; idle or paused bucket processes have their working sets trimmed, at most every 10 s |
 | 3 Pause | below half the margin for 3 s, or free commit below `[ram] commit_headroom` | the newest bucket tree is suspended, then trimmed; another every 3 s while memory stays below the line or commit stays short; the oldest paused tree resumes, one at a time, once available memory has stayed above 1.25 times the margin, with commit clear, for 10 s (longer when trees that came back are paused again) |
-| 4 Kill | commit critical with everything already paused | not built in 0.1.11: Headroom warns, and `[ram] allow_kill` changes nothing |
+| 4 Kill | commit critical with everything already paused | not built in 0.2.0: Headroom warns, and `[ram] allow_kill` changes nothing |
 
 ```{=latex}
 \begin{figure}[H]
@@ -494,14 +511,24 @@ memory reading in `headroom status`, and lines in the log (`ram_level`, `squeeze
 `ram_pause`, `ram_resume`, `ram_warn`) with the reason for each step. `headroom why` shows a pause
 to whoever asks about the tree.
 
-::: {.status title="Where the ladder stands in 0.1.11"}
-Under a real eater the ladder works end to end and stays inside its own tree, but its acceptance
-item is not met. With a test daemon that saw 9.0 GiB available against a margin of 7.96 GiB, a
-6 GiB eater at about 0.5 GiB/s kept the reading below half the margin for **8.0 s, against the 5 s
-allowed**: the pause came 5.0 s after the line was crossed (the 3 s hold plus up to two
-once-a-second readings), the trim of 6 GiB took 0.6 s, and the pages took 2.3 s to come back
-(F42). The changes of D59 are meant to answer that; they pass the scripted tests but have not been
-measured under real pressure. 0.2.0 waits for this item.
+::: {.status title="Where the ladder stands in 0.2.0"}
+Under a real eater the ladder works end to end and stays inside its own tree (F42), and stage 2's
+memory item is met, **at its limit**. With a test daemon that saw 9.0 GiB available against a
+margin of 7.96 GiB (the pause line, half of it, at 3.98 GiB) and a 6 GiB eater at about 1 GiB/s,
+the longest stretch below the line was **5.0 s, 2.5 s and 3.0 s** in the three judged runs,
+against the 5 s allowed; before D59 it was 8.0 s (F44). The worst run is the case left to the 3 s
+hold by design: an eater that stops just under the line, so the reading stops falling and stays
+there for the hold, a tick, and about a second for the pages to come back. A slower machine could
+take that case over 5 s.
+
+The case that would show the design wrong, the stage's falsifier, did not happen. With a test daemon
+that saw 6.0 GiB against a margin of 5.0 GiB (pause line 2.5 GiB), an eater at about 2 GiB/s was
+paused before memory ran out in three runs of three: 2.5 to 2.7 s below the line, its lowest reading
+0.25 to 0.75 GiB, never zero (F45). Trimming and pausing restore the margin, so
+hard per-tree caps stay opt-in (spec\ §9).
+
+Measured on December 3, 2026, on one machine (8 cores, 64 GiB) 2 to 12% busy. Not tried: an eater
+faster than about 2 GiB/s, several eaters at once, a machine under heavy load.
 :::
 
 **Known limits** (D58).

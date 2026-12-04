@@ -10,7 +10,7 @@ Headroom is two programs and one folder of state. It installs nothing else.
 
 | What | Where | Notes |
 |----------------------|-------------------------------|-----------------------------------------------|
-| `headroom.exe` | where `build.bat` put it: the root of the repository | The console program, with every verb. |
+| `headroom.exe` | where you unzipped it, or where `build.bat` put it: the root of the repository | The console program, with every verb. |
 | `headroomw.exe` | beside `headroom.exe` | The same program, linked without a console window: what the logon task starts. |
 | State folder | `%LOCALAPPDATA%\headroom` | Per user, made when first needed. `HEADROOM_STATE` names another (for tests). |
 | Config | `headroom.toml` in the state folder | Yours. Headroom reads it and never rewrites it (D44). `HEADROOM_CONFIG` names another file (for tests). |
@@ -219,14 +219,14 @@ The memory ladder (chapter \ref{memory-disk}).
 |------------------|--------------------|--------------|------------------------------------------------|
 | `margin` | `"max(4GiB, 12.5%)"` | a size; % of physical memory | Available memory kept clear of the bucket. Above half of physical memory, half is used. |
 | `commit_headroom` | `"10%"` | a size; % of the commit limit | Commit kept free, against the live limit. Above half of the limit, half is used. |
-| `allow_kill` | `false` | true, false | Accepted and checked, but the ladder's last level is not built in 0.1.11: with `true` it still only warns. |
+| `allow_kill` | `false` | true, false | Accepted and checked, but the ladder's last level is not built in 0.2.0: with `true` it still only warns. |
 | `gate_wait_s` | `600` | 0 to 86400 | How long `headroom run` waits at a shut gate before it starts anyway; 0: it never waits. |
 
 ## [vram]
 
 | Key | Default | What it does |
 |----------|-----------|------------------------------------------------------------------|
-| `margin` | `"1.5GiB"` | For stage 3's VRAM gate, which is not built. Read and checked; changes nothing in 0.1.11. |
+| `margin` | `"1.5GiB"` | For stage 3's VRAM gate, which is not built. Read and checked; changes nothing in 0.2.0. |
 
 ## [disk]
 

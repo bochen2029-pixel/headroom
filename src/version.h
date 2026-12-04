@@ -5,10 +5,10 @@
 
 namespace headroom {
 
-constexpr const char* kVersion = "0.1.11";
+constexpr const char* kVersion = "0.2.0";
 
 // What exists, in a phrase. It changes with the first stage that lands (docs/ROADMAP.md).
-constexpr const char* kStage = "stage 1 (the CPU core) is done; stage 2 (the memory ladder, the disk watch) is in, its memory item not yet met; the emergency blow is fired from the tray, by hand";
+constexpr const char* kStage = "stage 1 (the CPU core) and stage 2 (the memory ladder, the disk watch) are done; the emergency blow is fired from the tray, by hand";
 
 constexpr const char* kPurpose =
     "foreground-first resource governor for Windows 11: heavy background process trees go into a "

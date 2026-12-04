@@ -695,3 +695,17 @@ count, shows no fill. Firing is exactly D61's: on the release, decided by `hold_
 timer only paints. Before it, nothing showed while the button was held, so a person could not tell
 when the second was up (the owner asked "is that one real second?"; the last review of D61 had
 noted the same gap). `headroom ui --preview` draws the question held at 60% and full.
+
+### D63 · 0.2.0 is the first release: a zip and the guide, built from the public copy
+Stage 2's acceptance list is met (F43, F44, F45), and the owner said "Yes, release 0.2.0"
+(2026-12-03). The release is `v0.2.0` on the public repository: `headroom-0.2.0-win-x64.zip`
+(headroom.exe, headroomw.exe, LICENSE, README.md and the guide as a PDF), the guide on its own, and
+`SHA256SUMS.txt`. Everything in it is built from the public tree at the tagged commit, never from
+this repository, so the binaries match the source anyone can read; the public build differs from
+this one only in wording (the review files it does not carry are named by description). The exe is
+not code-signed, so SmartScreen warns before the first run, and the notes say so. Stage 2b's
+emergency blow is in it as built: fired only by a person's press and hold on BLOW NOW (D61, D62);
+its open items stay with 0.2.1. The notes state the known limits: the memory item met at its limit,
+by the hold path (F44); a real blow of the whole session never fired, and its WSL step untested; an
+elevated daemon with an unelevated wrapper under User Account Control untested (D30); VRAM (stage
+3) not built; one machine.
